@@ -2008,6 +2008,10 @@ static const struct qcom_pas_data eliza_cdsp_resource = {
 };
 
 static const struct of_device_id qcom_pas_of_match[] = {
+	{ .compatible = "qcom,alor-adsp-pas", .data = &sm8550_adsp_resource },
+	{ .compatible = "qcom,alor-cdsp-pas", .data = &sm8550_cdsp_resource },
+	{ .compatible = "qcom,alor-mpss-pas", .data = &sm8750_mpss_resource },
+	{ .compatible = "qcom,alor-soccp-pas", .data = &kaanapali_soccp_resource },
 	{ .compatible = "qcom,eliza-adsp-pas", .data = &sm8550_adsp_resource },
 	{ .compatible = "qcom,eliza-cdsp-pas", .data = &eliza_cdsp_resource },
 	{ .compatible = "qcom,glymur-soccp-pas", .data = &glymur_soccp_resource },

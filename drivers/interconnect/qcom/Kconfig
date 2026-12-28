@@ -55,6 +55,17 @@ config INTERCONNECT_QCOM_HAWI
 	  This is a driver for the Qualcomm Network-on-Chip on hawi-based
 	  platforms.
 
+config INTERCONNECT_QCOM_ALOR
+	tristate "Qualcomm Alor (SM8845) interconnect driver"
+	depends on INTERCONNECT_QCOM_RPMH_POSSIBLE
+	depends on ARM64 || COMPILE_TEST
+	select INTERCONNECT_QCOM_RPMH
+	select INTERCONNECT_QCOM_BCM_VOTER
+	default ARCH_QCOM
+	help
+	  This is a driver for the Qualcomm Network-on-Chip on Alor (SM8845)
+	  platforms.
+
 config INTERCONNECT_QCOM_KAANAPALI
 	tristate "Qualcomm Kaanapali interconnect driver"
 	depends on INTERCONNECT_QCOM_RPMH_POSSIBLE

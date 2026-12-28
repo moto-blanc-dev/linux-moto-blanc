@@ -42,7 +42,7 @@ static const struct pll_vco taycan_eko_t_vco[] = {
 };
 
 /* 950.0 MHz Configuration */
-static const struct alpha_pll_config gpu_cc_pll0_config = {
+static struct alpha_pll_config gpu_cc_pll0_config = {
 	.l = 0x31,
 	.cal_l = 0x48,
 	.alpha = 0x7aaa,
@@ -469,6 +469,7 @@ static const struct qcom_cc_desc gpu_cc_kaanapali_desc = {
 };
 
 static const struct of_device_id gpu_cc_kaanapali_match_table[] = {
+	{ .compatible = "qcom,alor-gpucc" },
 	{ .compatible = "qcom,kaanapali-gpucc" },
 	{ .compatible = "qcom,molokai-gpucc" },
 	{ }
@@ -477,7 +478,8 @@ MODULE_DEVICE_TABLE(of, gpu_cc_kaanapali_match_table);
 
 static int gpu_cc_kaanapali_probe(struct platform_device *pdev)
 {
-	if (of_device_is_compatible(pdev->dev.of_node, "qcom,molokai-gpucc")) {
+	if (of_device_is_compatible(pdev->dev.of_node, "qcom,molokai-gpucc") ||
+	    of_device_is_compatible(pdev->dev.of_node, "qcom,alor-gpucc")) {
 		gpu_cc_pll0.config = &molokai_gpu_cc_pll0_config;
 
 		gpu_cc_cx_accu_shift_clk.halt_reg = 0x9108;

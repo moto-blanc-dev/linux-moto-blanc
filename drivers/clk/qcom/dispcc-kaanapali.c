@@ -71,7 +71,7 @@ static const struct pll_vco taycan_eko_t_vco[] = {
 };
 
 /* 257.142858 MHz Configuration */
-static const struct alpha_pll_config disp_cc_pll0_config = {
+static struct alpha_pll_config disp_cc_pll0_config = {
 	.l = 0xd,
 	.cal_l = 0x48,
 	.alpha = 0x6492,
@@ -101,7 +101,7 @@ static struct clk_alpha_pll disp_cc_pll0 = {
 };
 
 /* 300.0 MHz Configuration */
-static const struct alpha_pll_config disp_cc_pll1_config = {
+static struct alpha_pll_config disp_cc_pll1_config = {
 	.l = 0xf,
 	.cal_l = 0x48,
 	.alpha = 0xa000,
@@ -1927,6 +1927,7 @@ static const struct qcom_cc_desc disp_cc_kaanapali_desc = {
 };
 
 static const struct of_device_id disp_cc_kaanapali_match_table[] = {
+	{ .compatible = "qcom,alor-dispcc" },
 	{ .compatible = "qcom,kaanapali-dispcc" },
 	{ }
 };
@@ -1934,6 +1935,11 @@ MODULE_DEVICE_TABLE(of, disp_cc_kaanapali_match_table);
 
 static int disp_cc_kaanapali_probe(struct platform_device *pdev)
 {
+	if (of_device_is_compatible(pdev->dev.of_node, "qcom,alor-dispcc")) {
+		disp_cc_pll0_config.config_ctl_hi_val = 0x0a8060e0;
+		disp_cc_pll1_config.config_ctl_hi_val = 0x0a8060e0;
+	}
+
 	return qcom_cc_probe(pdev, &disp_cc_kaanapali_desc);
 }
 

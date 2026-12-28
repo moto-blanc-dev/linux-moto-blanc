@@ -153,6 +153,15 @@ config PINCTRL_IPQ9650
 	  Qualcomm Technologies Inc. IPQ9650 platform. Select this for
 	  IPQ9650.
 
+config PINCTRL_ALOR
+	tristate "Qualcomm Alor (SM8845) pin controller driver"
+	depends on ARM64 || COMPILE_TEST
+	default ARCH_QCOM
+	help
+	  This is the pinctrl, pinmux, pinconf and gpiolib driver for the
+	  Qualcomm Technologies Inc TLMM block found on the Qualcomm
+	  Technologies Inc Alor (SM8845) platform.
+
 config PINCTRL_KAANAPALI
 	tristate "Qualcomm Kaanapali pin controller driver"
 	depends on ARM64 || COMPILE_TEST

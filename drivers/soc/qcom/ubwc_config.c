@@ -114,6 +114,7 @@ static const struct qcom_ubwc_cfg_data ubwc_7_0_hbb16 = {
 };
 
 static const struct of_device_id qcom_ubwc_configs[] __maybe_unused = {
+	{ .compatible = "qcom,alor", .data = &ubwc_6_0_hbb16 },
 	{ .compatible = "qcom,apq8016", .data = &no_ubwc_data },
 	{ .compatible = "qcom,apq8026", .data = &no_ubwc_data },
 	{ .compatible = "qcom,apq8074", .data = &no_ubwc_data },
