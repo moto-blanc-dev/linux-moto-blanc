@@ -1243,6 +1243,13 @@ config GPIO_ADNP
 	  enough to represent all pins, but the driver will assume a
 	  register layout for 64 pins (8 registers).
 
+config GPIO_AW95016
+	tristate "Awinic AW95016A 16-bit I2C GPIO expander"
+	select GPIOLIB_IRQCHIP
+	select REGMAP_I2C
+	help
+	  GPIO driver for the Awinic AW95016A 16-channel I2C GPIO expander.
+
 config GPIO_FXL6408
 	tristate "FXL6408 I2C GPIO expander"
 	select GPIO_REGMAP
