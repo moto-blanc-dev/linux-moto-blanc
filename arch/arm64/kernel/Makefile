@@ -89,3 +89,10 @@ endif
 
 # for cleaning
 subdir- += vdso vdso32
+
+# blanc (Motorola Razr Fold / SM8845): early framebuffer console & embedded mainline DTB
+obj-$(CONFIG_BLANC_EARLY_FB) += blanc_early.o
+obj-$(CONFIG_BLANC_FORCE_BUILTIN_DTB) += blanc_dtb.o
+BLANC_DTB ?= alor-motorola-blanc
+AFLAGS_blanc_dtb.o += -DBLANC_DTB_FILE='"arch/arm64/boot/dts/qcom/$(BLANC_DTB).dtb"'
+$(obj)/blanc_dtb.o: arch/arm64/boot/dts/qcom/$(BLANC_DTB).dtb

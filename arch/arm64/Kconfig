@@ -470,6 +470,23 @@ config AMPERE_ERRATUM_AC04_CPU_23
 config ARM64_WORKAROUND_CLEAN_CACHE
 	bool
 
+config BLANC_FORCE_BUILTIN_DTB
+	bool "blanc: force use of built-in board DTB"
+	default n
+	help
+	  Motorola Razr Fold (blanc / SM8845) ABL validates and overlays the
+	  stock vendor_boot DTB + dtbo. Enable this to keep vendor_boot/dtbo
+	  untouched while replacing __fdt_pointer in setup_arch() with the
+	  embedded mainline board DTB.
+
+config BLANC_EARLY_FB
+	bool "blanc: early framebuffer console (draw kernel log on splash)"
+	default n
+	help
+	  Draw kernel log messages directly onto the bootloader continuous-splash
+	  framebuffer until DRM/fbcon takes over. Enable with cmdline
+	  blanc.fb=0x<phys>,<stride_px>,<height>,<width>,<bpp>.
+
 config ARM64_ERRATUM_826319
 	bool "Cortex-A53: 826319: System might deadlock if a write cannot complete until read data is accepted"
 	default y
