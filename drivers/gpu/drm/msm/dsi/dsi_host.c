@@ -1882,6 +1882,7 @@ static int dsi_host_parse_lane_data(struct msm_dsi_host *msm_host,
 
 static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc_config *dsc)
 {
+	u8 override_max_qp0 = dsc->rc_range_params[0].range_max_qp;
 	int ret;
 
 	if (dsc->bits_per_pixel & 0xf) {
@@ -1919,6 +1920,14 @@ static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc
 		DRM_DEV_ERROR(&msm_host->pdev->dev, "could not find DSC RC parameters\n");
 		return ret;
 	}
+
+	/*
+	 * Preserve Novatek 10bpc/8bpp DSC panel RC override (range_max_qp[0] = 8
+	 * instead of pre-SCR 4, matching downstream qcom,mdss-dsc-novateck-ic).
+	 */
+	if (override_max_qp0 == 8 && dsc->bits_per_component == 10 &&
+	    dsc->bits_per_pixel == (8 << 4))
+		dsc->rc_range_params[0].range_max_qp = override_max_qp0;
 
 	dsc->initial_scale_value = drm_dsc_initial_scale_value(dsc);
 	dsc->line_buf_depth = dsc->bits_per_component + 1;

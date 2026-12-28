@@ -826,6 +826,18 @@ config DRM_PANEL_NOVATEK_NT37801
 	  NT37810) AMOLED DSI Video Mode LCD panel module with 1440x3200
 	  resolution.
 
+config DRM_PANEL_NOVATEK_NT37900
+	tristate "Novatek NT37900 / NT37707 CSOT AMOLED DSI panels (Motorola blanc)"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	select DRM_DISPLAY_DSC_HELPER
+	select DRM_DISPLAY_HELPER
+	help
+	  Say Y here to enable support for the Motorola Razr Fold (blanc)
+	  dual foldable CSOT AMOLED DSI command-mode DSC panels (inner 8.09"
+	  NT37900 2484x2232 and outer 6.67" NT37707 1080x2520).
+
 config DRM_PANEL_NOVATEK_NT39016
 	tristate "Novatek NT39016 RGB/SPI panel"
 	depends on OF && SPI

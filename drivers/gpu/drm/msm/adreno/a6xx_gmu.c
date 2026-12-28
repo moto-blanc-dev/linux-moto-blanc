@@ -1913,7 +1913,11 @@ static int a6xx_gmu_rpmh_votes_init(struct a6xx_gmu *gmu)
 	if (gmxc == ERR_PTR(-EPROBE_DEFER))
 		return -EPROBE_DEFER;
 
-	/* If GMxC has levels, prefer it as the secondary rail for GX votes */
+	/*
+	 * If GMxC is present with non-zero corners, prefer that as secondary
+	 * rail for GX votes; some SoCs (e.g. SM8845/alor) expose a dummy
+	 * all-zero gmxc.lvl entry in cmd-db and must fall back to mx.lvl.
+	 */
 	sec_id = IS_ERR_OR_NULL(gmxc) ? "mx.lvl" : "gmxc.lvl";
 
 	/* Build the GX votes */
@@ -2512,7 +2516,9 @@ static int a6xx_gmu_pdev_bind(struct a6xx_gpu *a6xx_gpu, struct device *dev)
 	gmu->gxpd = dev_pm_domain_attach_by_name(gmu->dev, "gx");
 
 	/* Get the power levels for the GMU and GPU */
-	a6xx_gmu_pwrlevels_probe(gmu);
+	ret = a6xx_gmu_pwrlevels_probe(gmu);
+	if (ret)
+		dev_warn(gmu->dev, "GMU pwrlevels probe returned %d\n", ret);
 
 	ret = a6xx_gmu_acd_probe(gmu);
 	if (ret)
