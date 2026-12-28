@@ -1253,6 +1253,34 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 	return hci_recv_frame(hdev, skb);
 }
 
+#define QCA_PERI_CMD_PKT		0x31
+#define QCA_PERI_EVT_PKT		0x34
+#define QCA_PERI_EVT_HDR_SIZE		3	/* ssid(1) + evt(1) + plen(1) */
+#define QCA_PERI_EVT_PLEN_OFFSET	2
+
+static int qca_recv_peri_event(struct hci_dev *hdev, struct sk_buff *skb)
+{
+	struct hci_uart *hu = hci_get_drvdata(hdev);
+	struct qca_data *qca = hu->priv;
+
+	bt_dev_dbg(hdev, "QCA Peri event len=%u: %*ph", skb->len,
+		   min_t(int, skb->len, 16), skb->data);
+
+	if (test_bit(QCA_DROP_VENDOR_EVENT, &qca->flags))
+		complete(&qca->drop_ev_comp);
+
+	kfree_skb(skb);
+
+	return 0;
+}
+
+#define QCA_PERI_EVENT \
+	.type = QCA_PERI_EVT_PKT, \
+	.hlen = QCA_PERI_EVT_HDR_SIZE, \
+	.loff = QCA_PERI_EVT_PLEN_OFFSET, \
+	.lsize = 1, \
+	.maxlen = HCI_MAX_EVENT_SIZE
+
 #define QCA_IBS_SLEEP_IND_EVENT \
 	.type = HCI_IBS_SLEEP_IND, \
 	.hlen = 0, \
@@ -1282,6 +1310,7 @@ static const struct h4_recv_pkt qca_recv_pkts[] = {
 	{ QCA_IBS_WAKE_IND_EVENT,  .recv = qca_ibs_wake_ind  },
 	{ QCA_IBS_WAKE_ACK_EVENT,  .recv = qca_ibs_wake_ack  },
 	{ QCA_IBS_SLEEP_IND_EVENT, .recv = qca_ibs_sleep_ind },
+	{ QCA_PERI_EVENT,          .recv = qca_recv_peri_event },
 };
 
 static int qca_recv(struct hci_uart *hu, const void *data, int count)
@@ -1350,22 +1379,39 @@ static int qca_set_baudrate(struct hci_dev *hdev, uint8_t baudrate)
 {
 	struct hci_uart *hu = hci_get_drvdata(hdev);
 	struct qca_data *qca = hu->priv;
+	enum qca_btsoc_type soc_type = qca_soc_type(hu);
 	struct sk_buff *skb;
 	u8 cmd[] = { 0x01, 0x48, 0xFC, 0x01, 0x00 };
+	u8 peri_cmd[] = { QCA_PERI_CMD_PKT, 0x00, 0xF1, 0xFF, 0x02, 0x02, 0x00 };
+	const u8 *buf;
+	size_t len;
 
 	if (baudrate > QCA_BAUDRATE_3200000)
 		return -EINVAL;
 
-	cmd[4] = baudrate;
+	/*
+	 * Ganges 2.0 (WCN7851 / Peach) owns the shared UART through the
+	 * Peripheral subsystem (H4 packet type 0x31, opcode 0xFFF1, subop 0x02)
+	 * rather than the legacy BT HCI 0xFC48 command.
+	 */
+	if (soc_type == QCA_WCN7851) {
+		peri_cmd[6] = baudrate;
+		buf = peri_cmd;
+		len = sizeof(peri_cmd);
+	} else {
+		cmd[4] = baudrate;
+		buf = cmd;
+		len = sizeof(cmd);
+	}
 
-	skb = bt_skb_alloc(sizeof(cmd), GFP_KERNEL);
+	skb = bt_skb_alloc(len, GFP_KERNEL);
 	if (!skb) {
 		bt_dev_err(hdev, "Failed to allocate baudrate packet");
 		return -ENOMEM;
 	}
 
 	/* Assign commands to change baudrate and packet type. */
-	skb_put_data(skb, cmd, sizeof(cmd));
+	skb_put_data(skb, buf, len);
 	hci_skb_pkt_type(skb) = HCI_COMMAND_PKT;
 
 	skb_queue_tail(&qca->txq, skb);
@@ -1381,7 +1427,7 @@ static int qca_set_baudrate(struct hci_dev *hdev, uint8_t baudrate)
 		      CMD_TRANS_TIMEOUT);
 
 	/* Give the controller time to process the request */
-	switch (qca_soc_type(hu)) {
+	switch (soc_type) {
 	case QCA_WCN3950:
 	case QCA_WCN3988:
 	case QCA_WCN3990:
@@ -1392,6 +1438,10 @@ static int qca_set_baudrate(struct hci_dev *hdev, uint8_t baudrate)
 	case QCA_WCN6855:
 	case QCA_WCN7850:
 		usleep_range(1000, 10000);
+		break;
+
+	case QCA_WCN7851:
+		msleep(20);
 		break;
 
 	default:
@@ -1479,6 +1529,7 @@ static int qca_check_speeds(struct hci_uart *hu)
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_WCN7851:
 		if (!qca_get_speed(hu, QCA_INIT_SPEED) &&
 		    !qca_get_speed(hu, QCA_OPER_SPEED))
 			return -EINVAL;
@@ -1523,6 +1574,7 @@ static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
 		case QCA_QCA2066:
 		case QCA_WCN6855:
 		case QCA_WCN7850:
+		case QCA_WCN7851:
 			hci_uart_set_flow_control(hu, true);
 			break;
 
@@ -1536,6 +1588,7 @@ static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
 		case QCA_WCN6750:
 		case QCA_WCN6855:
 		case QCA_WCN7850:
+		case QCA_WCN7851:
 			reinit_completion(&qca->drop_ev_comp);
 			set_bit(QCA_DROP_VENDOR_EVENT, &qca->flags);
 			break;
@@ -1563,6 +1616,7 @@ error:
 		case QCA_QCA2066:
 		case QCA_WCN6855:
 		case QCA_WCN7850:
+		case QCA_WCN7851:
 			hci_uart_set_flow_control(hu, false);
 			break;
 
@@ -1576,11 +1630,12 @@ error:
 		case QCA_WCN6750:
 		case QCA_WCN6855:
 		case QCA_WCN7850:
-			/* Wait for the controller to send the vendor event
+		case QCA_WCN7851:
+			/* Wait for the controller to send the vendor/peri event
 			 * for the baudrate change command.
 			 */
 			if (!wait_for_completion_timeout(&qca->drop_ev_comp,
-						 msecs_to_jiffies(100))) {
+						 msecs_to_jiffies(200))) {
 				bt_dev_err(hu->hdev,
 					   "Failed to change controller baudrate\n");
 				ret = -ETIMEDOUT;
@@ -1912,6 +1967,7 @@ static int qca_power_on(struct hci_dev *hdev)
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_WCN7851:
 		ret = qca_regulator_init(hu);
 		break;
 
@@ -2011,6 +2067,10 @@ static int qca_setup(struct hci_uart *hu)
 		soc_name = "wcn7850";
 		break;
 
+	case QCA_WCN7851:
+		soc_name = "wcn7851";
+		break;
+
 	default:
 		soc_name = "ROME/QCA6390";
 	}
@@ -2035,6 +2095,7 @@ retry:
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_WCN7851:
 		if (qcadev && qcadev->bdaddr_property_broken)
 			hci_set_quirk(hdev, HCI_QUIRK_BDADDR_PROPERTY_BROKEN);
 
@@ -2069,6 +2130,7 @@ retry:
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_WCN7851:
 		break;
 
 	default:
@@ -2256,6 +2318,21 @@ static const struct qca_device_data qca_soc_data_wcn6855 __maybe_unused = {
 
 static const struct qca_device_data qca_soc_data_wcn7850 __maybe_unused = {
 	.soc_type = QCA_WCN7850,
+	.vregs = (struct qca_vreg []) {
+		{ "vddio", 5000 },
+		{ "vddaon", 26000 },
+		{ "vdddig", 126000 },
+		{ "vddrfa0p8", 102000 },
+		{ "vddrfa1p2", 257000 },
+		{ "vddrfa1p9", 302000 },
+	},
+	.num_vregs = 6,
+	.capabilities = QCA_CAP_WIDEBAND_SPEECH | QCA_CAP_VALID_LE_STATES |
+			QCA_CAP_HFP_HW_OFFLOAD,
+};
+
+static const struct qca_device_data qca_soc_data_wcn7851 __maybe_unused = {
+	.soc_type = QCA_WCN7851,
 	.vregs = (struct qca_vreg []) {
 		{ "vddio", 5000 },
 		{ "vddaon", 26000 },
@@ -2547,6 +2624,7 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_WCN7851:
 		if (!device_property_present(&serdev->dev, "enable-gpios")) {
 			/*
 			 * Backward compatibility with old DT sources. If the
@@ -2562,6 +2640,8 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 			 * through the power sequence. In such cases, fall through
 			 * to follow the legacy flow.
 			 */
+			if (PTR_ERR(qcadev->pwrseq) == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
 			if (IS_ERR(qcadev->pwrseq))
 				qcadev->pwrseq = NULL;
 			else
@@ -2588,7 +2668,8 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 		    (data->soc_type == QCA_WCN6750 ||
 		     data->soc_type == QCA_QCA2066 ||
 		     data->soc_type == QCA_WCN6855 ||
-		     data->soc_type == QCA_WCN7850))
+		     data->soc_type == QCA_WCN7850 ||
+		     data->soc_type == QCA_WCN7851))
 			bt_en_available = false;
 
 		qcadev->sw_ctrl = devm_gpiod_get_optional(&serdev->dev, "swctrl",
@@ -2597,7 +2678,8 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 		    (data->soc_type == QCA_WCN6750 ||
 		     data->soc_type == QCA_QCA2066 ||
 		     data->soc_type == QCA_WCN6855 ||
-		     data->soc_type == QCA_WCN7850)) {
+		     data->soc_type == QCA_WCN7850 ||
+		     data->soc_type == QCA_WCN7851)) {
 			dev_err(&serdev->dev, "failed to acquire SW_CTRL gpio\n");
 			return PTR_ERR(qcadev->sw_ctrl);
 		}
@@ -2699,6 +2781,7 @@ static void qca_serdev_remove(struct serdev_device *serdev)
 	case QCA_QCA2066:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+	case QCA_WCN7851:
 		if (qcadev->vregs_on)
 			qca_power_off(&qcadev->serdev_hu);
 		break;
@@ -2901,6 +2984,8 @@ static const struct of_device_id qca_bluetooth_of_match[] = {
 	{ .compatible = "qcom,wcn6750-bt", .data = &qca_soc_data_wcn6750},
 	{ .compatible = "qcom,wcn6855-bt", .data = &qca_soc_data_wcn6855},
 	{ .compatible = "qcom,wcn7850-bt", .data = &qca_soc_data_wcn7850},
+	{ .compatible = "qcom,wcn7851-bt", .data = &qca_soc_data_wcn7851},
+	{ .compatible = "qcom,peach-bt", .data = &qca_soc_data_wcn7851},
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, qca_bluetooth_of_match);
