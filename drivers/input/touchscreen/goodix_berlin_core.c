@@ -67,12 +67,11 @@
 #define GOODIX_BERLIN_THP_HDR_LEN		14
 #define GOODIX_BERLIN_THP_MUTUAL_OFFSET		20
 #define GOODIX_BERLIN_THP_MAX_CELLS		2048
+#define GOODIX_BERLIN_THP_MAX_SEN		64
 #define GOODIX_BERLIN_THP_CAL_FRAMES		8
 #define GOODIX_BERLIN_THP_THRESH_DOWN		60
 #define GOODIX_BERLIN_THP_THRESH_UP		38
 #define GOODIX_BERLIN_THP_THRESH_NEIGH		18
-#define GOODIX_BERLIN_THP_CM_BAND		40
-#define GOODIX_BERLIN_THP_CM_SHIFT_RECAL	15
 #define GOODIX_BERLIN_THP_STUCK_FRAMES		780 /* ~6s @ 130 Hz */
 #define GOODIX_BERLIN_THP_EDGE_PAD_Q8		64 /* 0.25 cell */
 
@@ -552,6 +551,28 @@ static int goodix_berlin_request_handle_reset(struct goodix_berlin_core *cd)
 	return 0;
 }
 
+static s32 goodix_berlin_thp_row_median(const s16 *row, int len)
+{
+	s16 tmp[GOODIX_BERLIN_THP_MAX_SEN];
+	int i, j;
+
+	for (i = 0; i < len; i++) {
+		s16 v = row[i];
+
+		j = i;
+		while (j > 0 && tmp[j - 1] > v) {
+			tmp[j] = tmp[j - 1];
+			j--;
+		}
+		tmp[j] = v;
+	}
+
+	if (len & 1)
+		return tmp[len / 2];
+
+	return ((s32)tmp[len / 2 - 1] + (s32)tmp[len / 2]) / 2;
+}
+
 static void goodix_berlin_thp_reset_baseline(struct goodix_berlin_core *cd)
 {
 	if (cd->thp_prev_touches > 0) {
@@ -595,11 +616,9 @@ static void goodix_berlin_thp_process_frame(struct goodix_berlin_core *cd)
 	int cand_r[GOODIX_BERLIN_MAX_TOUCH * 2];
 	int cand_c[GOODIX_BERLIN_MAX_TOUCH * 2];
 	int cand_v[GOODIX_BERLIN_MAX_TOUCH * 2];
+	u8 hdr_post[GOODIX_BERLIN_THP_HDR_LEN];
 	int n_cand = 0, n_touches = 0, active_cells = 0;
-	s64 all_sum = 0, cm_sum = 0;
-	int cm_cnt = 0;
-	s32 mean_all, cm;
-	u16 seq, frame_len;
+	u16 seq, seq_post, frame_len;
 	int i, r, c, error;
 
 	error = regmap_raw_read(cd->regmap, cd->frame_data_addr,
@@ -624,66 +643,74 @@ static void goodix_berlin_thp_process_frame(struct goodix_berlin_core *cd)
 	seq = get_unaligned_le16(&cd->thp_buf[4]);
 	if (cd->thp_seq_valid && seq == cd->thp_last_seq)
 		return;
+
+	/* Re-read header to discard any frame overwritten mid-SPI-read */
+	error = regmap_raw_read(cd->regmap, cd->frame_data_addr,
+				hdr_post, sizeof(hdr_post));
+	if (error)
+		return;
+	seq_post = get_unaligned_le16(&hdr_post[4]);
+	if (seq_post != seq)
+		return;
+
 	cd->thp_last_seq = seq;
 	cd->thp_seq_valid = true;
 
-	/* Initial baseline calibration (average of first 8 frames, Q8) */
+	/*
+	 * Initial baseline calibration (8-frame average of row-median-removed
+	 * raw values, Q8). Stripping per-row medians cancels both global OLED
+	 * DPMS shifts and +/-250 count 120Hz LTPO OLED row emission coupling.
+	 */
 	if (cd->thp_cal_frames < GOODIX_BERLIN_THP_CAL_FRAMES) {
-		for (i = 0; i < n; i++) {
-			s32 val = (s16)get_unaligned_le16(
-				&cd->thp_buf[GOODIX_BERLIN_THP_MUTUAL_OFFSET + i * 2]);
-			cd->thp_base[i] += val << 5; /* * 256 / 8 */
+		for (r = 0; r < drv; r++) {
+			s16 row_raw[GOODIX_BERLIN_THP_MAX_SEN];
+			s32 rmed;
+
+			for (c = 0; c < sen; c++)
+				row_raw[c] = (s16)get_unaligned_le16(
+					&cd->thp_buf[GOODIX_BERLIN_THP_MUTUAL_OFFSET +
+						     (r * sen + c) * 2]);
+			rmed = goodix_berlin_thp_row_median(row_raw, sen);
+			for (c = 0; c < sen; c++)
+				cd->thp_base[r * sen + c] +=
+					((s32)row_raw[c] - rmed) << 5;
 		}
 		cd->thp_cal_frames++;
 		return;
 	}
 
-	/* Pass 1a: raw diff = baseline - raw (finger reduces mutual cap) */
-	for (i = 0; i < n; i++) {
-		s32 val = (s16)get_unaligned_le16(
-			&cd->thp_buf[GOODIX_BERLIN_THP_MUTUAL_OFFSET + i * 2]);
-		s32 d = (cd->thp_base[i] >> 8) - val;
-
-		cd->thp_diff[i] = clamp_val(d, -32000, 32000);
-		all_sum += cd->thp_diff[i];
-	}
-
 	/*
-	 * Pass 1b: two-step trimmed common-mode estimation.
-	 * Works reliably even when OLED DPMS off/on shifts the entire panel
-	 * capacitance by 30-100+ counts at once.
+	 * Pass 1: compute d0 = base - raw, then subtract each drv row's exact
+	 * median. A finger only affects ~3/40 cells in a row so the row median
+	 * cleanly removes both global DPMS shifts and per-row OLED scan noise
+	 * without attenuating finger peaks.
 	 */
-	mean_all = (s32)div_s64(all_sum, n);
-	for (i = 0; i < n; i++) {
-		if (abs((int)cd->thp_diff[i] - mean_all) <
-		    GOODIX_BERLIN_THP_CM_BAND) {
-			cm_sum += cd->thp_diff[i];
-			cm_cnt++;
+	for (r = 0; r < drv; r++) {
+		s16 row_d0[GOODIX_BERLIN_THP_MAX_SEN];
+		s32 rmed;
+
+		for (c = 0; c < sen; c++) {
+			int idx = r * sen + c;
+			s32 val = (s16)get_unaligned_le16(
+				&cd->thp_buf[GOODIX_BERLIN_THP_MUTUAL_OFFSET +
+					     idx * 2]);
+			s32 d = (cd->thp_base[idx] >> 8) - val;
+
+			row_d0[c] = clamp_val(d, -32000, 32000);
+		}
+		rmed = goodix_berlin_thp_row_median(row_d0, sen);
+		for (c = 0; c < sen; c++) {
+			int idx = r * sen + c;
+			s32 d = (s32)row_d0[c] - rmed;
+
+			cd->thp_diff[idx] = clamp_val(d, -32000, 32000);
+			if (cd->thp_diff[idx] >= GOODIX_BERLIN_THP_THRESH_UP)
+				active_cells++;
 		}
 	}
-	cm = (cm_cnt >= n / 4) ? (s32)div_s64(cm_sum, cm_cnt) : mean_all;
 
-	/*
-	 * A sudden whole-panel capacitance jump (>= 15 counts) indicates an
-	 * OLED display DPMS off/on or charger transient where bezel/camera
-	 * cells shift non-uniformly. Release touches and cleanly recalibrate
-	 * the per-cell baseline over the next 8 frames (~60 ms).
-	 */
-	if (abs(cm) >= GOODIX_BERLIN_THP_CM_SHIFT_RECAL) {
-		goodix_berlin_thp_reset_baseline(cd);
-		return;
-	}
-
-	for (i = 0; i < n; i++) {
-		s32 d = (s32)cd->thp_diff[i] - cm;
-
-		cd->thp_diff[i] = clamp_val(d, -32000, 32000);
-		if (cd->thp_diff[i] >= GOODIX_BERLIN_THP_THRESH_UP)
-			active_cells++;
-	}
-
-	/* Reject full-panel transients / invalid baselines (> 16% cells lit) */
-	if (active_cells > n / 6) {
+	/* Reject full-panel transients / invalid baselines (> 25% cells lit) */
+	if (active_cells > n / 4) {
 		goodix_berlin_thp_reset_baseline(cd);
 		return;
 	}
@@ -826,27 +853,22 @@ static void goodix_berlin_thp_process_frame(struct goodix_berlin_core *cd)
 		n_touches++;
 	}
 
-	/* Pass 4: adaptive baseline update for untouched cells */
+	/* Pass 4: adaptive baseline update using row-median-removed diff */
 	for (i = 0; i < n; i++) {
-		s32 val, target, err;
+		s32 d = cd->thp_diff[i];
 
 		if (cd->thp_mask[i])
 			continue;
-		if (n_touches > 0 && cd->thp_diff[i] > 20)
+		if (n_touches > 0 && d > 20)
 			continue;
 
-		val = (s16)get_unaligned_le16(
-			&cd->thp_buf[GOODIX_BERLIN_THP_MUTUAL_OFFSET + i * 2]);
-		target = val << 8;
-		err = target - cd->thp_base[i];
-
-		if (cd->thp_diff[i] < -25) {
+		if (d < -25) {
 			/* Fast recovery if a finger present at boot lifted */
-			cd->thp_base[i] += err / 8;
+			cd->thp_base[i] -= d * 32;
 		} else if (n_touches == 0) {
-			cd->thp_base[i] += err / 64;
+			cd->thp_base[i] -= d * 4;
 		} else {
-			cd->thp_base[i] += err / 128;
+			cd->thp_base[i] -= d * 2;
 		}
 	}
 
@@ -917,7 +939,8 @@ static int goodix_berlin_thp_detect(struct goodix_berlin_core *cd)
 	bool valid = false;
 	int retry, error;
 
-	if (!cd->frame_data_addr || !cd->drv_num || !cd->sen_num)
+	if (!cd->frame_data_addr || !cd->drv_num || !cd->sen_num ||
+	    cd->sen_num > GOODIX_BERLIN_THP_MAX_SEN)
 		return 0;
 
 	n_cells = (u16)cd->drv_num * cd->sen_num;
