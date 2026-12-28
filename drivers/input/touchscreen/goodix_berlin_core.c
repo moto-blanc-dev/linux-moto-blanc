@@ -68,10 +68,12 @@
 #define GOODIX_BERLIN_THP_MUTUAL_OFFSET		20
 #define GOODIX_BERLIN_THP_MAX_CELLS		2048
 #define GOODIX_BERLIN_THP_CAL_FRAMES		8
-#define GOODIX_BERLIN_THP_THRESH_DOWN		55
-#define GOODIX_BERLIN_THP_THRESH_UP		35
-#define GOODIX_BERLIN_THP_THRESH_NEIGH		16
-#define GOODIX_BERLIN_THP_CM_MAX_DELTA		45
+#define GOODIX_BERLIN_THP_THRESH_DOWN		60
+#define GOODIX_BERLIN_THP_THRESH_UP		38
+#define GOODIX_BERLIN_THP_THRESH_NEIGH		18
+#define GOODIX_BERLIN_THP_CM_BAND		40
+#define GOODIX_BERLIN_THP_CM_SHIFT_RECAL	15
+#define GOODIX_BERLIN_THP_STUCK_FRAMES		780 /* ~6s @ 130 Hz */
 #define GOODIX_BERLIN_THP_EDGE_PAD_Q8		64 /* 0.25 cell */
 
 struct goodix_berlin_fw_version {
@@ -198,6 +200,8 @@ struct goodix_berlin_core {
 	u16 thp_last_seq;
 	bool thp_seq_valid;
 	u8 thp_cal_frames;
+	u8 thp_down_debounce;
+	u16 thp_still_frames;
 	int thp_prev_touches;
 	u8 *thp_buf;
 	s32 *thp_base;
@@ -548,6 +552,19 @@ static int goodix_berlin_request_handle_reset(struct goodix_berlin_core *cd)
 	return 0;
 }
 
+static void goodix_berlin_thp_reset_baseline(struct goodix_berlin_core *cd)
+{
+	if (cd->thp_prev_touches > 0) {
+		input_mt_sync_frame(cd->input_dev);
+		input_sync(cd->input_dev);
+		cd->thp_prev_touches = 0;
+	}
+	memset(cd->thp_base, 0, cd->thp_n_cells * sizeof(*cd->thp_base));
+	cd->thp_cal_frames = 0;
+	cd->thp_down_debounce = 0;
+	cd->thp_still_frames = 0;
+}
+
 static bool goodix_berlin_thp_near_prev(struct goodix_berlin_core *cd,
 					int r, int c)
 {
@@ -578,10 +595,10 @@ static void goodix_berlin_thp_process_frame(struct goodix_berlin_core *cd)
 	int cand_r[GOODIX_BERLIN_MAX_TOUCH * 2];
 	int cand_c[GOODIX_BERLIN_MAX_TOUCH * 2];
 	int cand_v[GOODIX_BERLIN_MAX_TOUCH * 2];
-	int n_cand = 0, n_touches = 0;
-	s64 cm_sum = 0;
+	int n_cand = 0, n_touches = 0, active_cells = 0;
+	s64 all_sum = 0, cm_sum = 0;
 	int cm_cnt = 0;
-	s32 cm = 0;
+	s32 mean_all, cm;
 	u16 seq, frame_len;
 	int i, r, c, error;
 
@@ -621,28 +638,54 @@ static void goodix_berlin_thp_process_frame(struct goodix_berlin_core *cd)
 		return;
 	}
 
-	/* Pass 1: raw diff = baseline - raw (finger reduces mutual cap) */
+	/* Pass 1a: raw diff = baseline - raw (finger reduces mutual cap) */
 	for (i = 0; i < n; i++) {
 		s32 val = (s16)get_unaligned_le16(
 			&cd->thp_buf[GOODIX_BERLIN_THP_MUTUAL_OFFSET + i * 2]);
 		s32 d = (cd->thp_base[i] >> 8) - val;
 
 		cd->thp_diff[i] = clamp_val(d, -32000, 32000);
-		if (d > -GOODIX_BERLIN_THP_CM_MAX_DELTA &&
-		    d < GOODIX_BERLIN_THP_CM_MAX_DELTA) {
-			cm_sum += d;
+		all_sum += cd->thp_diff[i];
+	}
+
+	/*
+	 * Pass 1b: two-step trimmed common-mode estimation.
+	 * Works reliably even when OLED DPMS off/on shifts the entire panel
+	 * capacitance by 30-100+ counts at once.
+	 */
+	mean_all = (s32)div_s64(all_sum, n);
+	for (i = 0; i < n; i++) {
+		if (abs((int)cd->thp_diff[i] - mean_all) <
+		    GOODIX_BERLIN_THP_CM_BAND) {
+			cm_sum += cd->thp_diff[i];
 			cm_cnt++;
 		}
 	}
+	cm = (cm_cnt >= n / 4) ? (s32)div_s64(cm_sum, cm_cnt) : mean_all;
 
-	/* Subtract common-mode offset (display/charger coupling) */
-	if (cm_cnt >= n / 2)
-		cm = (s32)div_s64(cm_sum, cm_cnt);
+	/*
+	 * A sudden whole-panel capacitance jump (>= 15 counts) indicates an
+	 * OLED display DPMS off/on or charger transient where bezel/camera
+	 * cells shift non-uniformly. Release touches and cleanly recalibrate
+	 * the per-cell baseline over the next 8 frames (~60 ms).
+	 */
+	if (abs(cm) >= GOODIX_BERLIN_THP_CM_SHIFT_RECAL) {
+		goodix_berlin_thp_reset_baseline(cd);
+		return;
+	}
 
 	for (i = 0; i < n; i++) {
 		s32 d = (s32)cd->thp_diff[i] - cm;
 
 		cd->thp_diff[i] = clamp_val(d, -32000, 32000);
+		if (cd->thp_diff[i] >= GOODIX_BERLIN_THP_THRESH_UP)
+			active_cells++;
+	}
+
+	/* Reject full-panel transients / invalid baselines (> 16% cells lit) */
+	if (active_cells > n / 6) {
+		goodix_berlin_thp_reset_baseline(cd);
+		return;
 	}
 
 	/* Pass 2: detect 2D local maxima in [drv x sen] mutual-cap grid */
@@ -805,6 +848,40 @@ static void goodix_berlin_thp_process_frame(struct goodix_berlin_core *cd)
 		} else {
 			cd->thp_base[i] += err / 128;
 		}
+	}
+
+	/* Watchdog: prevent permanently stuck motionless phantom touches */
+	if (n_touches > 0 && n_touches == cd->thp_prev_touches) {
+		bool all_still = true;
+
+		for (i = 0; i < n_touches; i++) {
+			if (abs((int)new_r[i] - (int)cd->thp_prev_r[i]) > 96 ||
+			    abs((int)new_c[i] - (int)cd->thp_prev_c[i]) > 96) {
+				all_still = false;
+				break;
+			}
+		}
+		if (all_still) {
+			if (++cd->thp_still_frames >=
+			    GOODIX_BERLIN_THP_STUCK_FRAMES) {
+				goodix_berlin_thp_reset_baseline(cd);
+				return;
+			}
+		} else {
+			cd->thp_still_frames = 0;
+		}
+	} else {
+		cd->thp_still_frames = 0;
+	}
+
+	/* 2-frame debounce on initial touch-down to reject 1-frame spikes */
+	if (cd->thp_prev_touches == 0 && n_touches > 0) {
+		if (cd->thp_down_debounce == 0) {
+			cd->thp_down_debounce = 1;
+			return;
+		}
+	} else if (n_touches == 0) {
+		cd->thp_down_debounce = 0;
 	}
 
 	/* Pass 5: report multi-touch slots (skip idle no-op frames) */
@@ -987,6 +1064,7 @@ static int goodix_berlin_input_dev_config(struct goodix_berlin_core *cd,
 					  const struct input_id *id)
 {
 	struct input_dev *input_dev;
+	char pid_str[9];
 	int error;
 
 	input_dev = devm_input_allocate_device(cd->dev);
@@ -996,13 +1074,37 @@ static int goodix_berlin_input_dev_config(struct goodix_berlin_core *cd,
 	cd->input_dev = input_dev;
 	input_set_drvdata(input_dev, cd);
 
-	input_dev->name = "Goodix Berlin Capacitive TouchScreen";
+	memcpy(pid_str, cd->fw_version.patch_pid, 8);
+	pid_str[8] = '\0';
+	strim(pid_str);
+
+	if (pid_str[0]) {
+		input_dev->name = devm_kasprintf(cd->dev, GFP_KERNEL,
+						 "Goodix Berlin %s TouchScreen",
+						 pid_str);
+		if (!input_dev->name)
+			return -ENOMEM;
+	} else {
+		input_dev->name = "Goodix Berlin Capacitive TouchScreen";
+	}
+
 	input_dev->phys = devm_kasprintf(cd->dev, GFP_KERNEL, "%s/input0",
 					 dev_name(cd->dev));
 	if (!input_dev->phys)
 		return -ENOMEM;
 
 	input_dev->id = *id;
+	if (!input_dev->id.vendor)
+		input_dev->id.vendor = 0x27c6;
+	if (!input_dev->id.product) {
+		if (!strncmp(pid_str, "9916", 4))
+			input_dev->id.product = 0x9916;
+		else if (!strncmp(pid_str, "9966", 4))
+			input_dev->id.product = 0x9966;
+		else if (pid_str[0])
+			input_dev->id.product =
+				((u16)pid_str[0] << 8) | (u8)pid_str[1];
+	}
 
 	input_set_abs_params(cd->input_dev, ABS_MT_POSITION_X,
 			     0, SZ_64K - 1, 0, 0);
@@ -1011,12 +1113,12 @@ static int goodix_berlin_input_dev_config(struct goodix_berlin_core *cd,
 	input_set_abs_params(cd->input_dev, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
 
 	/*
-	 * The resolution of these touchscreens is about 10 units/mm, the actual
-	 * resolution does not matter much since we set INPUT_PROP_DIRECT.
-	 * Set it to 10 to ensure userspace isn't off by an order of magnitude.
+	 * Match physical resolution (~16 units/mm for ~415 PPI panels) so
+	 * compositors computing physical size from ABS_MT_POSITION_X/Y match
+	 * the corresponding DRM panel dimensions accurately.
 	 */
-	input_abs_set_res(cd->input_dev, ABS_MT_POSITION_X, 10);
-	input_abs_set_res(cd->input_dev, ABS_MT_POSITION_Y, 10);
+	input_abs_set_res(cd->input_dev, ABS_MT_POSITION_X, 16);
+	input_abs_set_res(cd->input_dev, ABS_MT_POSITION_Y, 16);
 
 	touchscreen_parse_properties(cd->input_dev, true, &cd->props);
 
@@ -1052,10 +1154,8 @@ static int goodix_berlin_resume(struct device *dev)
 		return error;
 
 	if (cd->thp_mode) {
-		memset(cd->thp_base, 0, cd->thp_n_cells * sizeof(*cd->thp_base));
-		cd->thp_cal_frames = 0;
+		goodix_berlin_thp_reset_baseline(cd);
 		cd->thp_seq_valid = false;
-		cd->thp_prev_touches = 0;
 	}
 
 	enable_irq(cd->irq);
