@@ -16,6 +16,7 @@
 #include <drm/display/drm_dsc_helper.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
+#include <drm/drm_of.h>
 #include <drm/drm_panel.h>
 #include <drm/drm_probe_helper.h>
 
@@ -36,6 +37,7 @@ struct nt37900_panel {
 	struct drm_dsc_config dsc;
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data *supplies;
+	enum drm_panel_orientation orientation;
 };
 
 static const struct regulator_bulk_data nt37900_supplies[] = {
@@ -428,11 +430,19 @@ static int nt37900_get_modes(struct drm_panel *panel,
 	return drm_connector_helper_get_modes_fixed(connector, &ctx->desc->mode);
 }
 
+static enum drm_panel_orientation nt37900_get_orientation(struct drm_panel *panel)
+{
+	struct nt37900_panel *ctx = to_nt37900_panel(panel);
+
+	return ctx->orientation;
+}
+
 static const struct drm_panel_funcs nt37900_panel_funcs = {
 	.prepare = nt37900_prepare,
 	.disable = nt37900_disable,
 	.unprepare = nt37900_unprepare,
 	.get_modes = nt37900_get_modes,
+	.get_orientation = nt37900_get_orientation,
 };
 
 static int nt37900_bl_update_status(struct backlight_device *bl)
@@ -499,6 +509,10 @@ static int nt37900_probe(struct mipi_dsi_device *dsi)
 	ctx->dsc = desc->dsc;
 	mipi_dsi_set_drvdata(dsi, ctx);
 
+	ret = drm_of_get_panel_orientation(dev->of_node, &ctx->orientation);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "Failed to get panel orientation\n");
+
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB101010;
 	dsi->mode_flags = MIPI_DSI_CLOCK_NON_CONTINUOUS |
@@ -541,8 +555,8 @@ static const struct nt37900_panel_desc blanc_csot_nt37900_desc = {
 		.vsync_start = 2232 + 32,
 		.vsync_end = 2232 + 32 + 2,
 		.vtotal = 2232 + 32 + 2 + 40,
-		.width_mm = 137,
-		.height_mm = 152,
+		.width_mm = 152,
+		.height_mm = 137,
 		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
 	},
 	.dsc = {

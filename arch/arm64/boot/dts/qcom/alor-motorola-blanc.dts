@@ -993,6 +993,7 @@
 		vci-supply = <&vreg_primary_panel_vci>;
 		vdd-supply = <&vreg_primary_panel_vdd>;
 		reset-gpios = <&tlmm 146 GPIO_ACTIVE_LOW>;
+		rotation = <270>;
 
 		port {
 			panel_inner_in: endpoint {
@@ -1027,7 +1028,7 @@
 	touchscreen@0 {
 		compatible = "goodix,gt9916";
 		reg = <0>;
-		spi-max-frequency = <5000000>;
+		spi-max-frequency = <15000000>;
 
 		interrupt-parent = <&tlmm>;
 		interrupts = <55 IRQ_TYPE_EDGE_FALLING>;
@@ -1036,8 +1037,10 @@
 		avdd-supply = <&vreg_ts_inner_avdd>;
 		vddio-supply = <&vreg_ts_inner_iovdd>;
 
-		touchscreen-size-x = <2484>;
-		touchscreen-size-y = <2232>;
+		touchscreen-size-x = <2232>;
+		touchscreen-size-y = <2484>;
+		touchscreen-inverted-x;
+		touchscreen-swapped-x-y;
 
 		pinctrl-0 = <&ts_inner_int_n>;
 		pinctrl-names = "default";
@@ -1050,7 +1053,7 @@
 	touchscreen@0 {
 		compatible = "goodix,gt9916";
 		reg = <0>;
-		spi-max-frequency = <5000000>;
+		spi-max-frequency = <15000000>;
 
 		interrupt-parent = <&tlmm>;
 		interrupts = <162 IRQ_TYPE_EDGE_FALLING>;
