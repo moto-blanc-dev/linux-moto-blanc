@@ -96,6 +96,7 @@
 #define ATH12K_M3_FILE			"m3.bin"
 #define ATH12K_AUX_UC_FILE		"aux_ucode.bin"
 #define ATH12K_MCSS_UC_FILE		"mcss_ucode.bin"
+#define ATH12K_QDSS_TRACE_CONFIG_FILE	"qdss_trace_config.cfg"
 #define ATH12K_REGDB_FILE_NAME		"regdb.bin"
 
 #define ATH12K_PCIE_MAX_PAYLOAD_SIZE	128

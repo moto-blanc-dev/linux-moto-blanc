@@ -1986,7 +1986,8 @@ static int va_macro_set_lpass_codec_version(struct va_macro *va)
 
 	lpass_macro_set_codec_version(version);
 
-	dev_dbg(va->dev, "LPASS Codec Version %s\n", lpass_macro_get_codec_version_string(version));
+	dev_info(va->dev, "LPASS VA Macro v%u.%u.%u (%s)\n",
+		 maj, min, step, lpass_macro_get_codec_version_string(version));
 
 	return 0;
 }

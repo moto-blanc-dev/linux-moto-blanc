@@ -199,6 +199,14 @@ static int prm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 		return 0;
 
 	switch (hdr->opcode) {
+	case GPR_BASIC_RSP_RESULT:
+		result = data->payload;
+		prm->result.opcode = result->opcode;
+		prm->result.status = result->status;
+		dev_err(&gdev->dev, "PRM basic rsp error: opcode=0x%x status=0x%x\n",
+			result->opcode, result->status);
+		wake_up(&prm->wait);
+		break;
 	case PRM_CMD_RSP_REQUEST_HW_RSC:
 	case PRM_CMD_RSP_RELEASE_HW_RSC:
 		result = data->payload;

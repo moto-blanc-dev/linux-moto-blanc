@@ -243,7 +243,7 @@ static int _set_staged_sspp(u32 stage, struct dpu_hw_stage_cfg *stage_cfg,
 		enum dpu_sspp pipe = stage_cfg->stage[stage][i];
 		enum dpu_sspp_multirect_index rect_index = stage_cfg->multirect_index[stage][i];
 
-		src_sel[i] = LM_BG_SRC_SEL_V12_RESET_VALUE;
+		src_sel[i] = LM_BG_SRC_SEL_V12_RESET_VALUE & 0xff;
 
 		if (!pipe)
 			continue;
@@ -277,7 +277,7 @@ static int _set_staged_sspp(u32 stage, struct dpu_hw_stage_cfg *stage_cfg,
 	/* calculate final SWI register value for rec-0 and rec-1 */
 	*value = 0;
 	for (i = 0; i < pipes_per_stage; i++)
-		*value |= src_sel[i] << (i * 8);
+		*value |= (src_sel[i] & 0xff) << (i * 8);
 
 	return 0;
 }

@@ -378,6 +378,7 @@ static unsigned long quirk_sm8450 = UCSI_DELAY_DEVICE_PDOS;
 static unsigned long quirk_x1e80100 = UCSI_DELAY_DEVICE_PDOS | UCSI_USB4_IMPLIES_USB;
 
 static const struct of_device_id pmic_glink_ucsi_of_quirks[] = {
+	{ .compatible = "qcom,alor-pmic-glink", .data = &quirk_sm8450, },
 	{ .compatible = "qcom,glymur-pmic-glink", .data = &quirk_sm8450, },
 	{ .compatible = "qcom,kaanapali-pmic-glink", .data = &quirk_sm8450, },
 	{ .compatible = "qcom,qcm6490-pmic-glink", .data = &quirk_sc8280xp, },

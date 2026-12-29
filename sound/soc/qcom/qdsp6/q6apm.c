@@ -144,13 +144,41 @@ static void q6apm_put_audioreach_graph(struct kref *ref)
 
 static int q6apm_get_apm_state(struct q6apm *apm)
 {
+	gpr_device_t *gdev = apm->gdev;
+	int attempt, rc;
+
 	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(0,
 								APM_CMD_GET_SPF_STATE, 0);
 	if (IS_ERR(pkt))
 		return PTR_ERR(pkt);
 
-	q6apm_send_cmd_sync(apm, pkt, APM_CMD_RSP_GET_SPF_STATE);
+	pkt->hdr.dest_domain = audioreach_gpr_dest_domain(gdev);
 
+	/*
+	 * ADSP SPF may still be initializing its GPR listener right after
+	 * audio_pd comes up. Poll briefly with a short timeout before giving up.
+	 */
+	for (attempt = 0; attempt < 15; attempt++) {
+		mutex_lock(&apm->lock);
+		apm->result.opcode = 0;
+		apm->result.status = 0;
+		apm->state = 0;
+
+		rc = gpr_send_pkt(gdev, pkt);
+		if (rc >= 0) {
+			rc = wait_event_timeout(apm->wait,
+						apm->result.opcode == APM_CMD_RSP_GET_SPF_STATE,
+						msecs_to_jiffies(500));
+		}
+		mutex_unlock(&apm->lock);
+
+		if (rc > 0 && apm->state)
+			return apm->state;
+
+		msleep(100);
+	}
+
+	dev_warn(apm->dev, "SPF not ready after polling APM_CMD_GET_SPF_STATE\n");
 	return apm->state;
 }
 
@@ -911,7 +939,12 @@ static int apm_probe(gpr_device_t *gdev)
 	smp_store_release(&dev->driver_data, apm);
 	g_apm = apm;
 
-	q6apm_get_apm_state(apm);
+	/*
+	 * Do not block synchronously in apm_probe() waiting for an APM reply:
+	 * on GLINK/APR platforms apm_probe() runs on the APR RX worker thread,
+	 * so waiting here blocks apm_callback() until timeout. Consumers call
+	 * q6apm_is_adsp_ready() once probe returns.
+	 */
 
 	ret = snd_soc_register_component(dev, &q6apm_audio_component, NULL, 0);
 	if (ret < 0) {

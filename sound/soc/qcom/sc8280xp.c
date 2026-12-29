@@ -945,9 +945,18 @@ static const struct qcom_snd_soc_common sm8750_priv_data = {
 	.wcd_jack = true,
 };
 
+static const struct qcom_snd_soc_common motorola_vantage_priv_data = {
+	.driver_name = "molokai",
+	.dapm_widgets = sc8280xp_dapm_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(sc8280xp_dapm_widgets),
+	.mi2s_bclk_enable = true,
+	.mi2s_32bit = true,
+};
+
 static const struct of_device_id snd_sc8280xp_dt_match[] = {
 	{ .compatible = "arduino,monza-sndcard", .data = &monza_priv_data },
 	{ .compatible = "ayaneo,pocket-s2-sndcard", .data = &ayaneo_ps2_priv_data },
+	{ .compatible = "motorola,blanc-sndcard", .data = &motorola_vantage_priv_data },
 	{ .compatible = "motorola,vantage-sndcard", .data = &motorola_vantage_priv_data },
 	{ .compatible = "qcom,eliza-sndcard", .data = &eliza_priv_data },
 	{ .compatible = "qcom,hawi-sndcard", .data = &hawi_priv_data },

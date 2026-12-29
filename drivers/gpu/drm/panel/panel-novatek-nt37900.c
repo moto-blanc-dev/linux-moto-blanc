@@ -38,13 +38,58 @@ struct nt37900_panel {
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data *supplies;
 	enum drm_panel_orientation orientation;
+	bool prepared_once;
+	bool prepared;
 };
 
+/* Exact stock blanc power-on sequence: vddio (1.8V) -> vdd (1.2V) -> vci (3.0V) */
 static const struct regulator_bulk_data nt37900_supplies[] = {
 	{ .supply = "vddio" },
-	{ .supply = "vci" },
 	{ .supply = "vdd" },
+	{ .supply = "vci" },
 };
+
+static int nt37900_power_on(struct nt37900_panel *ctx)
+{
+	int ret;
+
+	ret = regulator_enable(ctx->supplies[0].consumer); /* vddio */
+	if (ret < 0)
+		return ret;
+	usleep_range(2000, 3000);
+
+	ret = regulator_enable(ctx->supplies[1].consumer); /* vdd */
+	if (ret < 0)
+		goto err_vdd;
+	usleep_range(2000, 3000);
+
+	ret = regulator_enable(ctx->supplies[2].consumer); /* vci */
+	if (ret < 0)
+		goto err_vci;
+	usleep_range(5000, 6000);
+
+	return 0;
+
+err_vci:
+	regulator_disable(ctx->supplies[1].consumer);
+err_vdd:
+	regulator_disable(ctx->supplies[0].consumer);
+	return ret;
+}
+
+static void nt37900_power_off(struct nt37900_panel *ctx)
+{
+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	usleep_range(2000, 3000);
+
+	regulator_disable(ctx->supplies[2].consumer); /* vci */
+	usleep_range(2000, 3000);
+
+	regulator_disable(ctx->supplies[1].consumer); /* vdd */
+	usleep_range(2000, 3000);
+
+	regulator_disable(ctx->supplies[0].consumer); /* vddio */
+}
 
 static inline struct nt37900_panel *to_nt37900_panel(struct drm_panel *panel)
 {
@@ -372,9 +417,29 @@ static int nt37900_prepare(struct drm_panel *panel)
 	struct drm_dsc_picture_parameter_set pps;
 	int ret;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(nt37900_supplies), ctx->supplies);
+	ret = nt37900_power_on(ctx);
 	if (ret < 0)
 		return ret;
+
+	/*
+	 * If the bootloader (ABL/EDK2) left this panel active (continuous
+	 * splash), a short 3ms reset pulse while ELVDD/ELVSS is running leaves
+	 * NT37900 black until a full Sleep-In + reset cycle. Shut down cleanly
+	 * before the initial reset on first prepare.
+	 */
+	if (!ctx->prepared_once && gpiod_get_value_cansleep(ctx->reset_gpio) == 0) {
+		struct mipi_dsi_multi_context off_ctx = { .dsi = dsi };
+
+		dev_info(&dsi->dev, "panel active from bootloader; sleeping and resetting cleanly\n");
+		dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+		mipi_dsi_dcs_set_display_off_multi(&off_ctx);
+		mipi_dsi_msleep(&off_ctx, 20);
+		mipi_dsi_dcs_enter_sleep_mode_multi(&off_ctx);
+		mipi_dsi_msleep(&off_ctx, 120);
+		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+		msleep(20);
+	}
+	ctx->prepared_once = true;
 
 	nt37900_reset(ctx);
 
@@ -388,10 +453,11 @@ static int nt37900_prepare(struct drm_panel *panel)
 
 	if (dsi_ctx.accum_err) {
 		ret = dsi_ctx.accum_err;
-		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-		regulator_bulk_disable(ARRAY_SIZE(nt37900_supplies), ctx->supplies);
+		nt37900_power_off(ctx);
 		return ret;
 	}
+
+	ctx->prepared = true;
 
 	return 0;
 }
@@ -402,12 +468,12 @@ static int nt37900_disable(struct drm_panel *panel)
 	struct mipi_dsi_device *dsi = ctx->dsi;
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
 
-	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	/* Stock blanc live.dts sends 0x28/0x10 off sequence in LPM */
+	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 20);
 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 120);
-	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
 	return dsi_ctx.accum_err;
 }
@@ -416,8 +482,8 @@ static int nt37900_unprepare(struct drm_panel *panel)
 {
 	struct nt37900_panel *ctx = to_nt37900_panel(panel);
 
-	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-	regulator_bulk_disable(ARRAY_SIZE(nt37900_supplies), ctx->supplies);
+	ctx->prepared = false;
+	nt37900_power_off(ctx);
 
 	return 0;
 }
@@ -448,8 +514,12 @@ static const struct drm_panel_funcs nt37900_panel_funcs = {
 static int nt37900_bl_update_status(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
+	struct nt37900_panel *ctx = mipi_dsi_get_drvdata(dsi);
 	u16 brightness = backlight_get_brightness(bl);
 	int ret;
+
+	if (!ctx || !ctx->prepared)
+		return 0;
 
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);

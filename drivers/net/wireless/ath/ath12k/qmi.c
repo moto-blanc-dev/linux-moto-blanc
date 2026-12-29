@@ -1874,6 +1874,113 @@ static const struct qmi_elem_info qmi_wlanfw_ext_fw_bin_download_resp_msg_v01_ei
 	},
 };
 
+static const struct qmi_elem_info qmi_wlanfw_qdss_trace_config_download_req_msg_v01_ei[] = {
+	{
+		.data_type	= QMI_OPT_FLAG,
+		.elem_len	= 1,
+		.elem_size	= sizeof(u8),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x10,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01,
+					   total_size_valid),
+	},
+	{
+		.data_type	= QMI_UNSIGNED_4_BYTE,
+		.elem_len	= 1,
+		.elem_size	= sizeof(u32),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x10,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01,
+					   total_size),
+	},
+	{
+		.data_type	= QMI_OPT_FLAG,
+		.elem_len	= 1,
+		.elem_size	= sizeof(u8),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x11,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01,
+					   seg_id_valid),
+	},
+	{
+		.data_type	= QMI_UNSIGNED_4_BYTE,
+		.elem_len	= 1,
+		.elem_size	= sizeof(u32),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x11,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01,
+					   seg_id),
+	},
+	{
+		.data_type	= QMI_OPT_FLAG,
+		.elem_len	= 1,
+		.elem_size	= sizeof(u8),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x12,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01,
+					   data_valid),
+	},
+	{
+		.data_type	= QMI_DATA_LEN,
+		.elem_len	= 1,
+		.elem_size	= sizeof(u16),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x12,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01,
+					   data_len),
+	},
+	{
+		.data_type	= QMI_UNSIGNED_1_BYTE,
+		.elem_len	= QMI_WLANFW_MAX_DATA_SIZE_V01,
+		.elem_size	= sizeof(u8),
+		.array_type	= VAR_LEN_ARRAY,
+		.tlv_type	= 0x12,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01,
+					   data),
+	},
+	{
+		.data_type	= QMI_OPT_FLAG,
+		.elem_len	= 1,
+		.elem_size	= sizeof(u8),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x13,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01,
+					   end_valid),
+	},
+	{
+		.data_type	= QMI_UNSIGNED_1_BYTE,
+		.elem_len	= 1,
+		.elem_size	= sizeof(u8),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x13,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01,
+					   end),
+	},
+	{
+		.data_type	= QMI_EOTI,
+		.array_type	= NO_ARRAY,
+		.tlv_type	= QMI_COMMON_TLV_TYPE,
+	},
+};
+
+static const struct qmi_elem_info qmi_wlanfw_qdss_trace_config_download_resp_msg_v01_ei[] = {
+	{
+		.data_type	= QMI_STRUCT,
+		.elem_len	= 1,
+		.elem_size	= sizeof(struct qmi_response_type_v01),
+		.array_type	= NO_ARRAY,
+		.tlv_type	= 0x02,
+		.offset		= offsetof(struct qmi_wlanfw_qdss_trace_config_download_resp_msg_v01,
+					   resp),
+		.ei_array	= qmi_response_type_v01_ei,
+	},
+	{
+		.data_type	= QMI_EOTI,
+		.array_type	= NO_ARRAY,
+		.tlv_type	= QMI_COMMON_TLV_TYPE,
+	},
+};
+
 static const struct qmi_elem_info qmi_wlanfw_ce_tgt_pipe_cfg_s_v01_ei[] = {
 	{
 		.data_type	= QMI_UNSIGNED_4_BYTE,
@@ -2720,7 +2827,7 @@ int ath12k_qmi_respond_fw_mem_request(struct ath12k_base *ab)
 			req->mem_seg[i].size = ab->qmi.target_mem[i].size;
 			req->mem_seg[i].type = ab->qmi.target_mem[i].type;
 			ath12k_dbg(ab, ATH12K_DBG_QMI,
-				   "qmi req mem_seg[%d] %pad %u %u\n", i,
+				   "qmi req mem_seg[%d] %pad size=0x%x type=%u\n", i,
 				   &ab->qmi.target_mem[i].paddr,
 				   ab->qmi.target_mem[i].size,
 				   ab->qmi.target_mem[i].type);
@@ -3324,6 +3431,11 @@ int ath12k_qmi_request_target_cap(struct ath12k_base *ab)
 		    ab->qmi.target.fw_version,
 		    ab->qmi.target.fw_build_timestamp,
 		    ab->qmi.target.fw_build_id);
+	ath12k_dbg(ab, ATH12K_DBG_QMI,
+		   "qmi target_cap fw_caps_valid=%u fw_caps=0x%llx otp=%u dyn_ddr=%u\n",
+		   resp.fw_caps_valid, resp.fw_caps,
+		   resp.otp_version_valid ? resp.otp_version : 0,
+		   ab->qmi.dynamic_ddr_support);
 
 	r = ath12k_core_check_smbios(ab);
 	if (r)
@@ -3762,6 +3874,8 @@ int ath12k_qmi_wlanfw_m3_info_send(struct ath12k_base *ab)
 		}
 		req.addr = m3_mem->paddr;
 		req.size = m3_mem->size;
+		ath12k_dbg(ab, ATH12K_DBG_QMI, "qmi m3_info paddr=%pad size=0x%x\n",
+			   &m3_mem->paddr, req.size);
 	}
 
 	ret = qmi_txn_init(&ab->qmi.handle, &txn,
@@ -3825,6 +3939,8 @@ int ath12k_qmi_wlanfw_aux_uc_info_send(struct ath12k_base *ab)
 
 	req.addr = aux_uc_mem->paddr;
 	req.size = aux_uc_mem->size;
+	ath12k_dbg(ab, ATH12K_DBG_QMI, "qmi aux_uc_info paddr=%pad size=0x%x\n",
+		   &aux_uc_mem->paddr, req.size);
 
 	ret = qmi_txn_init(&ab->qmi.handle, &txn,
 			   qmi_wlanfw_aux_uc_info_resp_msg_v01_ei, &resp);
@@ -3855,6 +3971,101 @@ int ath12k_qmi_wlanfw_aux_uc_info_send(struct ath12k_base *ab)
 		goto out;
 	}
 out:
+	return ret;
+}
+
+static noinline_for_stack
+int ath12k_qmi_wlanfw_qdss_trace_config_send(struct ath12k_base *ab)
+{
+	struct qmi_wlanfw_qdss_trace_config_download_req_msg_v01 *req;
+	struct qmi_wlanfw_qdss_trace_config_download_resp_msg_v01 resp = {};
+	const struct firmware *fw = NULL;
+	const u8 *temp = NULL;
+	struct qmi_txn txn;
+	u32 remaining = 0;
+	int ret = 0;
+
+	req = kzalloc_obj(*req);
+	if (!req)
+		return -ENOMEM;
+
+	fw = ath12k_core_firmware_request(ab, ATH12K_QDSS_TRACE_CONFIG_FILE);
+	if (!IS_ERR(fw)) {
+		temp = fw->data;
+		remaining = fw->size;
+		ath12k_dbg(ab, ATH12K_DBG_QMI, "qmi qdss_trace_config size=%u\n",
+			   remaining);
+	} else {
+		ath12k_warn(ab, "failed to load %s (%ld), sending empty QDSS end\n",
+			    ATH12K_QDSS_TRACE_CONFIG_FILE, PTR_ERR(fw));
+		fw = NULL;
+	}
+
+	do {
+		req->total_size_valid = 1;
+		req->total_size = remaining;
+		req->end_valid = 1;
+		req->end = 0;
+
+		if (remaining) {
+			req->seg_id_valid = 1;
+			req->data_valid = 1;
+			if (remaining > QMI_WLANFW_MAX_DATA_SIZE_V01) {
+				req->data_len = QMI_WLANFW_MAX_DATA_SIZE_V01;
+			} else {
+				req->data_len = remaining;
+				req->end = 1;
+			}
+			memcpy(req->data, temp, req->data_len);
+		} else {
+			req->seg_id_valid = 0;
+			req->data_valid = 0;
+			req->data_len = 0;
+			req->end = 1;
+		}
+
+		memset(&resp, 0, sizeof(resp));
+		ret = qmi_txn_init(&ab->qmi.handle, &txn,
+				   qmi_wlanfw_qdss_trace_config_download_resp_msg_v01_ei,
+				   &resp);
+		if (ret < 0)
+			goto out;
+
+		ret = qmi_send_request(&ab->qmi.handle, NULL, &txn,
+				       QMI_WLANFW_QDSS_TRACE_CONFIG_DOWNLOAD_REQ_V01,
+				       QMI_WLANFW_QDSS_TRACE_CONFIG_DOWNLOAD_REQ_MSG_V01_MAX_LEN,
+				       qmi_wlanfw_qdss_trace_config_download_req_msg_v01_ei,
+				       req);
+		if (ret < 0) {
+			qmi_txn_cancel(&txn);
+			ath12k_warn(ab, "qmi failed to send QDSS trace config req, err = %d\n",
+				    ret);
+			goto out;
+		}
+
+		ret = qmi_txn_wait(&txn, msecs_to_jiffies(ATH12K_QMI_WLANFW_TIMEOUT_MS));
+		if (ret < 0) {
+			ath12k_warn(ab, "qmi failed QDSS trace config req %d\n", ret);
+			goto out;
+		}
+
+		if (resp.resp.result != QMI_RESULT_SUCCESS_V01) {
+			ath12k_warn(ab, "qmi QDSS trace config req failed, result: %u, err: %u\n",
+				    resp.resp.result, resp.resp.error);
+			ret = -EINVAL;
+			goto out;
+		}
+
+		if (remaining) {
+			remaining -= req->data_len;
+			temp += req->data_len;
+			req->seg_id++;
+		}
+	} while (remaining);
+
+out:
+	release_firmware(fw);
+	kfree(req);
 	return ret;
 }
 
@@ -4027,6 +4238,9 @@ static int ath12k_qmi_wlanfw_wlan_cfg_send(struct ath12k_base *ab)
 	} else {
 		req->shadow_reg_v3_valid = 0;
 	}
+
+	ath12k_dbg(ab, ATH12K_DBG_QMI, "qmi wlan_cfg tgt=%u svc=%u shadow_v3=%u\n",
+		   req->tgt_cfg_len, req->svc_cfg_len, req->shadow_reg_v3_len);
 
 	ret = qmi_txn_init(&ab->qmi.handle, &txn,
 			   qmi_wlanfw_wlan_cfg_resp_msg_v01_ei, &resp);
@@ -4329,6 +4543,14 @@ int ath12k_qmi_event_load_bdf(struct ath12k_qmi *qmi)
 		ret = ath12k_qmi_wlanfw_aux_uc_info_send(ab);
 		if (ret < 0) {
 			ath12k_warn(ab, "qmi failed to send aux_uc info req: %d\n", ret);
+			return ret;
+		}
+	}
+
+	if (!(hw_params->qmi_cnss_feature_bitmap & BIT(CNSS_QDSS_CFG_MISS_V01))) {
+		ret = ath12k_qmi_wlanfw_qdss_trace_config_send(ab);
+		if (ret < 0) {
+			ath12k_warn(ab, "qmi failed to send qdss trace config req: %d\n", ret);
 			return ret;
 		}
 	}

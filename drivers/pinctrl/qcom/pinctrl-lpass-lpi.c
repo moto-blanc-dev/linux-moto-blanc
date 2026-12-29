@@ -611,6 +611,39 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, ret, "failed to attach power domains\n");
 	}
 
+	{
+		struct clk *vote_clk;
+
+		/*
+		 * pm_clk_resume() ignores clk_prepare_enable() errors.
+		 * Verify LPASS core/LPR and audio votes work before registering
+		 * the pin controller so MMIO is never accessed unclocked.
+		 */
+		vote_clk = devm_clk_get_optional(dev, "core");
+		if (IS_ERR(vote_clk))
+			return dev_err_probe(dev, PTR_ERR(vote_clk),
+					     "unable to get core clock\n");
+		if (vote_clk) {
+			ret = clk_prepare_enable(vote_clk);
+			if (ret)
+				return dev_err_probe(dev, ret,
+						     "LPASS core/LPR vote failed\n");
+			clk_disable_unprepare(vote_clk);
+		}
+
+		vote_clk = devm_clk_get_optional(dev, "audio");
+		if (IS_ERR(vote_clk))
+			return dev_err_probe(dev, PTR_ERR(vote_clk),
+					     "unable to get audio clock\n");
+		if (vote_clk) {
+			ret = clk_prepare_enable(vote_clk);
+			if (ret)
+				return dev_err_probe(dev, ret,
+						     "LPASS audio vote failed\n");
+			clk_disable_unprepare(vote_clk);
+		}
+	}
+
 	ret = devm_pm_clk_create(dev);
 	if (ret)
 		return ret;

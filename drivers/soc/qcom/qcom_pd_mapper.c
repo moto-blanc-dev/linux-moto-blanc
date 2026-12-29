@@ -403,6 +403,26 @@ static const struct qcom_pdm_domain_data *glymur_domains[] = {
 	NULL,
 };
 
+static const struct qcom_pdm_domain_data mpss_oem_pd = {
+	.domain = "msm/modem/oem_pd",
+	.instance_id = 180,
+	.services = {
+		"oempd/srv1",
+		NULL,
+	},
+};
+
+static const struct qcom_pdm_domain_data *alor_domains[] = {
+	&adsp_audio_pd,
+	&adsp_ois_pd,
+	&adsp_root_pd,
+	&adsp_sensor_pd,
+	&cdsp_root_pd,
+	&mpss_root_pd_gps,
+	&mpss_oem_pd,
+	NULL,
+};
+
 static const struct qcom_pdm_domain_data *kaanapali_domains[] = {
 	&adsp_audio_pd,
 	&adsp_ois_pd,
@@ -644,7 +664,7 @@ static const struct qcom_pdm_domain_data *x1e80100_domains[] = {
 };
 
 static const struct of_device_id qcom_pdm_domains[] __maybe_unused = {
-	{ .compatible = "qcom,alor", .data = kaanapali_domains, },
+	{ .compatible = "qcom,alor", .data = alor_domains, },
 	{ .compatible = "qcom,apq8016", .data = NULL, },
 	{ .compatible = "qcom,apq8064", .data = NULL, },
 	{ .compatible = "qcom,apq8074", .data = NULL, },

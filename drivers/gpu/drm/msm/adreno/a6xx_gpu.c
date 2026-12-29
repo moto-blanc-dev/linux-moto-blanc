@@ -2806,7 +2806,7 @@ static struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
 
 	/* Set the speedbin value that is passed to userspace */
 	if (a6xx_read_speedbin(&pdev->dev, a6xx_gpu, info, &speedbin) || !speedbin)
-		speedbin = 0xffff;
+		speedbin = adreno_is_a829(adreno_gpu) ? 0 : 0xffff;
 	adreno_gpu->speedbin = (uint16_t) (0xffff & speedbin);
 
 	/*

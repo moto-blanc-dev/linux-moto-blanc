@@ -4,6 +4,7 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <linux/firmware.h>
 #include <linux/pci.h>
 
 #include "../pci.h"
@@ -19,6 +20,7 @@
 
 #define QCN9274_DEVICE_ID		0x1109
 #define WCN7850_DEVICE_ID		0x1107
+#define WCN7851_DEVICE_ID		0x110e
 #define QCC2072_DEVICE_ID		0x1112
 
 #define ATH12K_PCI_W7_SOC_HW_VERSION_1	1
@@ -31,6 +33,7 @@
 static const struct pci_device_id ath12k_wifi7_pci_id_table[] = {
 	{ PCI_VDEVICE(QCOM, QCN9274_DEVICE_ID) },
 	{ PCI_VDEVICE(QCOM, WCN7850_DEVICE_ID) },
+	{ PCI_VDEVICE(QCOM, WCN7851_DEVICE_ID) },
 	{ PCI_VDEVICE(QCOM, QCC2072_DEVICE_ID) },
 	{}
 };
@@ -149,6 +152,23 @@ static int ath12k_wifi7_pci_probe(struct pci_dev *pdev,
 		/* there is only one version till now */
 		ab->hw_rev = ATH12K_HW_QCC2072_HW10;
 		break;
+	case WCN7851_DEVICE_ID: {
+		const struct firmware *fw;
+
+		if (firmware_request_nowarn(&fw, "ath12k/WCN7851/hw2.0/amss.bin",
+					    &pdev->dev))
+			return -EPROBE_DEFER;
+		release_firmware(fw);
+
+		ab->id.bdf_search = ATH12K_BDF_SEARCH_BUS_AND_BOARD;
+		ab->msi.config = &ath12k_msi_config[ATH12K_MSI_CONFIG_PCI];
+		ab->static_window_map = false;
+		ab_pci->pci_ops = &ath12k_wifi7_pci_ops_wcn7850;
+		ab_pci->window_reg_addr = WINDOW_REG_ADDRESS_QCC2072;
+		ab->target_mem_mode = ATH12K_QMI_MEMORY_MODE_DEFAULT;
+		ab->hw_rev = ATH12K_HW_WCN7851_HW20;
+		break;
+	}
 	default:
 		dev_err(&pdev->dev, "Unknown Wi-Fi 7 PCI device found: 0x%x\n",
 			pci_dev->device);

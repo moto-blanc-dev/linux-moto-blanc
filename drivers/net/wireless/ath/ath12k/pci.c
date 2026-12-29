@@ -1643,7 +1643,8 @@ static int ath12k_pci_probe(struct pci_dev *pdev,
 	 */
 	ret = ab_pci->device_family_ops->probe(pdev, pci_dev);
 	if (ret) {
-		ath12k_err(ab, "failed to probe device: %d\n", ret);
+		if (ret != -EPROBE_DEFER)
+			ath12k_err(ab, "failed to probe device: %d\n", ret);
 		goto err_pci_free_region;
 	}
 

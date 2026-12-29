@@ -14,6 +14,7 @@
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/pmic_glink.h>
 #include <linux/math.h>
+#include <linux/math64.h>
 #include <linux/units.h>
 
 #define BATTMGR_CHEMISTRY_LEN	4
@@ -336,6 +337,9 @@ struct qcom_battmgr {
 
 	struct work_struct enable_work;
 
+	bool has_pending_usb_icl;
+	int pending_usb_icl_ua;
+
 	/*
 	 * @lock is used to prevent concurrent power supply requests to the
 	 * firmware, as it then stops responding.
@@ -644,6 +648,17 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 		val->intval = battmgr->status.current_now;
 		break;
 	case POWER_SUPPLY_PROP_POWER_NOW:
+		if (!battmgr->status.power_now &&
+		    battmgr->variant != QCOM_BATTMGR_SC8280XP &&
+		    battmgr->variant != QCOM_BATTMGR_X1E80100) {
+			if (!qcom_battmgr_bat_sm8350_update(battmgr, POWER_SUPPLY_PROP_VOLTAGE_NOW) &&
+			    !qcom_battmgr_bat_sm8350_update(battmgr, POWER_SUPPLY_PROP_CURRENT_NOW)) {
+				val->intval = div_s64((s64)battmgr->status.voltage_now *
+						      battmgr->status.current_now,
+						      1000000);
+				break;
+			}
+		}
 		val->intval = battmgr->status.power_now;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
@@ -1151,33 +1166,6 @@ static const struct power_supply_desc sc8280xp_usb_psy_desc = {
 		     BIT(POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID),
 };
 
-static int qcom_battmgr_usb_set_property(struct power_supply *psy,
-					 enum power_supply_property psp,
-					 const union power_supply_propval *pval)
-{
-	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
-	int ret;
-
-	if (!battmgr->service_up)
-		return -EAGAIN;
-
-	if (psp != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT || pval->intval < 0)
-		return -EINVAL;
-
-	mutex_lock(&battmgr->lock);
-	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
-					    USB_INPUT_CURR_LIMIT, pval->intval);
-	mutex_unlock(&battmgr->lock);
-
-	return ret;
-}
-
-static int qcom_battmgr_usb_is_writeable(struct power_supply *psy,
-					 enum power_supply_property psp)
-{
-	return psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT;
-}
-
 static const enum power_supply_property sm8350_usb_props[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
@@ -1188,6 +1176,87 @@ static const enum power_supply_property sm8350_usb_props[] = {
 	POWER_SUPPLY_PROP_USB_TYPE,
 	POWER_SUPPLY_PROP_TEMP,
 };
+
+static int qcom_battmgr_usb_apply_icl(struct qcom_battmgr *battmgr, int icl_ua)
+{
+	u32 val;
+	int ret;
+
+	mutex_lock(&battmgr->lock);
+
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
+					    USB_ADAP_TYPE, 0);
+	if (ret < 0)
+		goto out_unlock;
+
+	/*
+	 * Follow Qualcomm qti_battery_charger semantics: only apply USB
+	 * enumeration ICL votes on SDP, CDP, or PD ports, and never downgrade
+	 * a higher negotiated current_max (e.g. USB-C 3A / PD 15W+ / CDP 1.5A)
+	 * down to a USB2 500mA gadget draw limit.
+	 */
+	switch (battmgr->usb.usb_type) {
+	case POWER_SUPPLY_USB_TYPE_SDP:
+	case POWER_SUPPLY_USB_TYPE_CDP:
+	case POWER_SUPPLY_USB_TYPE_PD:
+		break;
+	default:
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	if (icl_ua > 0 && battmgr->usb.usb_type != POWER_SUPPLY_USB_TYPE_SDP) {
+		ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
+						    USB_CURR_MAX, 0);
+		if (!ret && battmgr->usb.current_max > (unsigned int)icl_ua) {
+			ret = 0;
+			goto out_unlock;
+		}
+	}
+
+	val = icl_ua < 0 ? U32_MAX : (u32)icl_ua;
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
+					    USB_INPUT_CURR_LIMIT, val);
+	if (!ret)
+		battmgr->usb.current_limit = val;
+
+out_unlock:
+	mutex_unlock(&battmgr->lock);
+	if (!ret && battmgr->usb_psy)
+		power_supply_changed(battmgr->usb_psy);
+	return ret;
+}
+
+static int qcom_battmgr_usb_is_writeable(struct power_supply *psy,
+					 enum power_supply_property psp)
+{
+	switch (psp) {
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+static int qcom_battmgr_usb_set_property(struct power_supply *psy,
+					 enum power_supply_property psp,
+					 const union power_supply_propval *val)
+{
+	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
+
+	if (psp != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT)
+		return -EINVAL;
+
+	mutex_lock(&battmgr->lock);
+	battmgr->pending_usb_icl_ua = val->intval;
+	battmgr->has_pending_usb_icl = true;
+	mutex_unlock(&battmgr->lock);
+
+	if (!battmgr->service_up)
+		return 0;
+
+	return qcom_battmgr_usb_apply_icl(battmgr, val->intval);
+}
 
 static const struct power_supply_desc sm8350_usb_psy_desc = {
 	.name = "qcom-battmgr-usb",
@@ -1710,9 +1779,20 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			break;
 		}
 		break;
+	case BATTMGR_BAT_PROPERTY_SET:
+	case BATTMGR_USB_PROPERTY_SET:
+	case BATTMGR_WLS_PROPERTY_SET:
+		if (payload_len != sizeof(resp->intval)) {
+			dev_warn(battmgr->dev,
+				 "invalid payload length for %#x set request: %zd\n",
+				 opcode, payload_len);
+			battmgr->error = -ENODATA;
+			goto out_complete;
+		}
+		battmgr->error = le32_to_cpu(resp->intval.result);
+		break;
 	case BATTMGR_REQUEST_NOTIFICATION:
 	case BATTMGR_CHG_CTRL_LIMIT_EN:
-	case BATTMGR_USB_PROPERTY_SET:
 		battmgr->error = 0;
 		break;
 	default:
@@ -1754,6 +1834,12 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 	mutex_unlock(&battmgr->lock);
 	if (ret)
 		dev_err(battmgr->dev, "failed to request power notifications\n");
+
+	if (battmgr->usb_psy)
+		power_supply_changed(battmgr->usb_psy);
+
+	if (battmgr->has_pending_usb_icl)
+		qcom_battmgr_usb_apply_icl(battmgr, battmgr->pending_usb_icl_ua);
 }
 
 static void qcom_battmgr_release_client(void *data)
@@ -1780,6 +1866,7 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
 }
 
 static const struct of_device_id qcom_battmgr_of_variants[] = {
+	{ .compatible = "qcom,alor-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8550 },
 	{ .compatible = "qcom,glymur-pmic-glink", .data = (void *)QCOM_BATTMGR_X1E80100 },
 	{ .compatible = "qcom,kaanapali-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8550 },
 	{ .compatible = "qcom,sc8180x-pmic-glink", .data = (void *)QCOM_BATTMGR_SC8280XP },
@@ -1860,6 +1947,13 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
 					     "failed to register wireless charing power supply\n");
 	} else {
+		/*
+		 * SM8350/SM8550-class firmware reports BATT_CHG_FULL and
+		 * BATT_CHG_FULL_DESIGN directly in uAh rather than via
+		 * BATTMGR_BAT_INFO.
+		 */
+		battmgr->unit = QCOM_BATTMGR_UNIT_mAh;
+
 		if (battmgr->variant == QCOM_BATTMGR_SM8550)
 			psy_desc = &sm8550_bat_psy_desc;
 		else

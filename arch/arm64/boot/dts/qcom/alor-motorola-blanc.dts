@@ -166,22 +166,11 @@
 			debounce-interval = <15>;
 			wakeup-source;
 		};
-
-		switch-case-hall-0 {
-			label = "Case Hall Sensor 0";
-			linux,input-type = <EV_SW>;
-			linux,code = <SW_DOCK>;
-			gpios = <&tlmm 108 GPIO_ACTIVE_LOW>;
-			debounce-interval = <15>;
-		};
-
-		switch-case-hall-1 {
-			label = "Case Hall Sensor 1";
-			linux,input-type = <EV_SW>;
-			linux,code = <SW_TABLET_MODE>;
-			gpios = <&tlmm 199 GPIO_ACTIVE_LOW>;
-			debounce-interval = <15>;
-		};
+		/*
+		 * Note: tlmm 108 and 199 are magnetic phone-case hall sensors,
+		 * NOT hinge/tablet-mode sensors. Do not map them to SW_TABLET_MODE
+		 * or SW_DOCK because KWin uses SW_TABLET_MODE for auto-rotation.
+		 */
 	};
 
 	pmic-glink {
@@ -196,6 +185,27 @@
 
 			power-role = "dual";
 			data-role = "dual";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					pmic_glink_hs_in: endpoint {
+						remote-endpoint = <&usb_dwc3_hs>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+
+					pmic_glink_ss_in: endpoint {
+						remote-endpoint = <&usb_dp_qmpphy_out>;
+					};
+				};
+			};
 		};
 	};
 
@@ -215,7 +225,6 @@
 		gpio = <&aw95016a 0 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		regulator-boot-on;
-		regulator-always-on;
 	};
 
 	vreg_primary_panel_vci: regulator-primary-panel-vci {
@@ -226,7 +235,6 @@
 		gpio = <&aw95016a 1 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		regulator-boot-on;
-		regulator-always-on;
 	};
 
 	vreg_primary_panel_vddio: regulator-primary-panel-vddio {
@@ -237,7 +245,6 @@
 		gpio = <&aw95016a 2 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		regulator-boot-on;
-		regulator-always-on;
 	};
 
 	vreg_ts_inner_iovdd: regulator-ts-inner-iovdd {
@@ -266,7 +273,6 @@
 		gpio = <&aw95016a 5 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		regulator-boot-on;
-		regulator-always-on;
 	};
 
 	vreg_sec_panel_vci: regulator-sec-panel-vci {
@@ -277,7 +283,6 @@
 		gpio = <&aw95016a 6 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		regulator-boot-on;
-		regulator-always-on;
 	};
 
 	vreg_sec_panel_vddio: regulator-sec-panel-vddio {
@@ -288,7 +293,6 @@
 		gpio = <&aw95016a 7 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		regulator-boot-on;
-		regulator-always-on;
 	};
 
 	vreg_ts_outer_avdd: regulator-ts-outer-avdd {
@@ -307,6 +311,64 @@
 		regulator-max-microvolt = <1800000>;
 		gpio = <&aw95016a 9 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
+	};
+
+	dmic_eldo: regulator-dmic-eldo {
+		compatible = "regulator-fixed";
+		regulator-name = "dmic-eldo";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		vin-supply = <&vreg_l10b_1p8>;
+		gpio = <&tlmm 96 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	sound {
+		compatible = "motorola,blanc-sndcard";
+		model = "Motorola-Blanc";
+
+		pinctrl-0 = <&senary_mi2s_default>;
+		pinctrl-names = "default";
+
+		audio-routing =
+			"VA DMIC0", "vdd-micb",
+			"VA DMIC1", "vdd-micb",
+			"VA DMIC2", "vdd-micb",
+			"VA DMIC3", "vdd-micb",
+			"VA DMIC4", "vdd-micb",
+			"VA DMIC5", "vdd-micb";
+
+		senary-mi2s-dai-link {
+			link-name = "Senary MI2S Playback";
+
+			codec {
+				sound-dai = <&tfa9865_earpiece>, <&tfa9865_speaker>;
+			};
+
+			cpu {
+				sound-dai = <&q6apmbedai SENARY_MI2S_RX>;
+			};
+
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
+
+		va-dai-link {
+			link-name = "VA Capture";
+
+			codec {
+				sound-dai = <&lpass_vamacro 0>;
+			};
+
+			cpu {
+				sound-dai = <&q6apmbedai VA_CODEC_DMA_TX_0>;
+			};
+
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
 	};
 
 	wcn7850-pmu {
@@ -674,7 +736,7 @@
 
 		vreg_l3k_1p1: ldo3 {
 			regulator-name = "vreg_l3k_1p1";
-			regulator-min-microvolt = <1050000>;
+			regulator-min-microvolt = <1200000>;
 			regulator-max-microvolt = <1200000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 			regulator-always-on;
@@ -927,9 +989,124 @@
 &i2c11 {
 	clock-frequency = <400000>;
 	status = "okay";
+
+	tfa9865_earpiece: audio-codec@34 {
+		compatible = "nxp,tfa9865";
+		reg = <0x34>;
+		reset-gpios = <&tlmm 182 GPIO_ACTIVE_LOW>;
+		sound-name-prefix = "Earpiece";
+		#sound-dai-cells = <0>;
+	};
+
+	tfa9865_speaker: audio-codec@35 {
+		compatible = "nxp,tfa9865";
+		reg = <0x35>;
+		reset-gpios = <&tlmm 183 GPIO_ACTIVE_LOW>;
+		sound-name-prefix = "Speaker";
+		#sound-dai-cells = <0>;
+	};
+};
+
+&lpass_rxmacro {
+	status = "disabled";
+};
+
+&lpass_txmacro {
+	status = "disabled";
+};
+
+&lpass_wsamacro {
+	status = "disabled";
+};
+
+&lpass_wsa2macro {
+	status = "disabled";
+};
+
+&lpass_tlmm {
+	/*
+	 * Alor ADSP PRM requires PARAM_ID_RSC_CPU_LPR (LPASS_HW_LPR_VOTE)
+	 * instead of legacy LPASS_HW_MACRO_VOTE before accessing LPASS MMIO.
+	 */
+	clocks = <&q6prmcc LPASS_HW_LPR_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+		 <&q6prmcc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+	clock-names = "core", "audio";
+
+	dmic45_default: dmic45-default-state {
+		clk-pins {
+			pins = "gpio12";
+			function = "dmic3_clk";
+			drive-strength = <8>;
+			output-high;
+		};
+
+		data-pins {
+			pins = "gpio13";
+			function = "dmic3_data";
+			drive-strength = <8>;
+			input-enable;
+		};
+	};
+
+	senary_mi2s_default: senary-mi2s-default-state {
+		clk-pins {
+			pins = "gpio10";
+			function = "i2s2_clk";
+			drive-strength = <8>;
+			bias-disable;
+		};
+
+		ws-pins {
+			pins = "gpio11";
+			function = "i2s2_ws";
+			drive-strength = <8>;
+			bias-disable;
+		};
+
+		data0-pins {
+			pins = "gpio15";
+			function = "i2s2_data";
+			drive-strength = <8>;
+			bias-pull-down;
+		};
+
+		data1-pins {
+			pins = "gpio16";
+			function = "i2s2_data";
+			drive-strength = <8>;
+			bias-disable;
+		};
+	};
+};
+
+&lpass_vamacro {
+	clocks = <&q6prmcc LPASS_HW_LPR_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+		 <&q6prmcc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+		 <&q6prmcc LPASS_CLK_ID_TX_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+	clock-names = "macro", "dcodec", "mclk";
+	pinctrl-0 = <&dmic01_default>, <&dmic23_default>, <&dmic45_default>;
+	pinctrl-names = "default";
+	vdd-micb-supply = <&dmic_eldo>;
+	qcom,dmic-sample-rate = <4800000>;
+};
+
+&q6apmbedai {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	dai@93 {
+		reg = <SENARY_MI2S_RX>;
+		clocks = <&q6prmcc LPASS_CLK_ID_SEN_MI2S_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+		clock-names = "bclk";
+	};
 };
 
 &ice {
+	status = "okay";
+};
+
+&ipa {
+	firmware-name = "qcom/alor/ipa_fws.mdt";
 	status = "okay";
 };
 
@@ -946,7 +1123,7 @@
 	status = "okay";
 
 	/* Outer 6.67" cover display: CSOT NT37707 1080x2520 120Hz DSC CMD */
-	panel@0 {
+	panel_outer: panel@0 {
 		compatible = "motorola,blanc-csot-nt37707";
 		reg = <0>;
 
@@ -982,7 +1159,7 @@
 	status = "okay";
 
 	/* Inner 8.09" foldable main display: CSOT NT37900 2484x2232 120Hz DSC CMD */
-	panel@0 {
+	panel_inner: panel@0 {
 		compatible = "motorola,blanc-csot-nt37900";
 		reg = <0>;
 
@@ -1028,7 +1205,8 @@
 	touchscreen@0 {
 		compatible = "goodix,gt9916";
 		reg = <0>;
-		spi-max-frequency = <15000000>;
+		spi-max-frequency = <30000000>;
+		panel = <&panel_inner>;
 
 		interrupt-parent = <&tlmm>;
 		interrupts = <55 IRQ_TYPE_EDGE_FALLING>;
@@ -1053,7 +1231,8 @@
 	touchscreen@0 {
 		compatible = "goodix,gt9916";
 		reg = <0>;
-		spi-max-frequency = <15000000>;
+		spi-max-frequency = <30000000>;
+		panel = <&panel_outer>;
 
 		interrupt-parent = <&tlmm>;
 		interrupts = <162 IRQ_TYPE_EDGE_FALLING>;
@@ -1304,13 +1483,14 @@
 };
 
 &usb {
-	/* Stage 1 bring-up: direct USB2 peripheral gadget (RNDIS + CDC-ACM) */
-	/delete-property/ usb-role-switch;
-	dr_mode = "peripheral";
+	/* Dual-role via pmic-glink UCSI with peripheral default for early initramfs */
+	dr_mode = "otg";
+	role-switch-default-mode = "peripheral";
 	maximum-speed = "high-speed";
 	qcom,select-utmi-as-pipe-clk;
 	phys = <&usb_hsphy>;
 	phy-names = "usb2-phy";
+	usb-psy-name = "qcom-battmgr-usb";
 	status = "okay";
 };
 
@@ -1325,4 +1505,12 @@
 	vdda-phy-supply = <&vreg_l2i_0p9>;
 	vdda-pll-supply = <&vreg_l2f_1p2>;
 	status = "okay";
+};
+
+&usb_dp_qmpphy_out {
+	remote-endpoint = <&pmic_glink_ss_in>;
+};
+
+&usb_dwc3_hs {
+	remote-endpoint = <&pmic_glink_hs_in>;
 };
