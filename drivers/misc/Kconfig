@@ -584,6 +584,14 @@ config TC9564_PCI
 	  quirk causes the ranges property in the endpoint's devicetree
 	  node to be updated dynamically.
 
+config GOODIX_FP
+	tristate "Goodix TEE Fingerprint Sensor platform support"
+	depends on OF && GPIOLIB
+	help
+	  This driver provides power, reset, interrupt wakeup, and /dev/goodix_fp
+	  character device control for Goodix capacitive fingerprint sensors
+	  whose SPI interface is managed inside a Trusted Execution Environment.
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"

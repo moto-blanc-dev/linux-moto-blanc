@@ -5,6 +5,7 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/dma-map-ops.h>
 #include <linux/firmware/qcom/qcom_tzmem.h>
 #include <linux/mm.h>
 
@@ -117,11 +118,67 @@ static int qcomtee_shm_unregister(struct tee_context *ctx, struct tee_shm *shm)
 static int pool_op_alloc(struct tee_shm_pool *pool, struct tee_shm *shm,
 			 size_t size, size_t align)
 {
+	size_t nr_pages = roundup(size, PAGE_SIZE) / PAGE_SIZE;
+
+	if (nr_pages > (1UL << MAX_PAGE_ORDER)) {
+		struct device *dev = &shm->ctx->teedev->dev;
+		struct page *page;
+		struct page **pages;
+		unsigned int i;
+		int rc;
+
+		page = dma_alloc_contiguous(dev, nr_pages * PAGE_SIZE,
+					    GFP_KERNEL, NUMA_NO_NODE);
+		if (!page)
+			return -ENOMEM;
+
+		shm->kaddr = page_address(page);
+		memset(shm->kaddr, 0, nr_pages * PAGE_SIZE);
+		shm->paddr = page_to_phys(page);
+		shm->size = nr_pages * PAGE_SIZE;
+
+		pages = kvcalloc(nr_pages, sizeof(*pages), GFP_KERNEL);
+		if (!pages) {
+			dma_free_contiguous(dev, page, shm->size);
+			shm->kaddr = NULL;
+			return -ENOMEM;
+		}
+
+		for (i = 0; i < nr_pages; i++)
+			pages[i] = page + i;
+
+		shm->pages = pages;
+		shm->num_pages = nr_pages;
+
+		rc = qcomtee_shm_register(shm->ctx, shm, pages, nr_pages,
+					  (unsigned long)shm->kaddr);
+		if (rc) {
+			kvfree(pages);
+			dma_free_contiguous(dev, page, shm->size);
+			shm->kaddr = NULL;
+			shm->pages = NULL;
+			return rc;
+		}
+
+		return 0;
+	}
+
 	return tee_dyn_shm_alloc_helper(shm, size, align, qcomtee_shm_register);
 }
 
 static void pool_op_free(struct tee_shm_pool *pool, struct tee_shm *shm)
 {
+	if (shm->num_pages > (1UL << MAX_PAGE_ORDER)) {
+		struct device *dev = &shm->ctx->teedev->dev;
+
+		qcomtee_shm_unregister(shm->ctx, shm);
+		dma_free_contiguous(dev, virt_to_page(shm->kaddr), shm->size);
+		shm->kaddr = NULL;
+		kvfree(shm->pages);
+		shm->pages = NULL;
+		return;
+	}
+
 	tee_dyn_shm_free_helper(shm, qcomtee_shm_unregister);
 }
 
