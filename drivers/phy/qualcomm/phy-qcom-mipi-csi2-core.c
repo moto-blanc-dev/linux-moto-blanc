@@ -36,8 +36,10 @@ phy_qcom_mipi_csi2_set_clock_rates(struct mipi_csi2phy_device *csi2phy,
 	int ret;
 
 	opp = dev_pm_opp_find_freq_ceil(dev, &opp_rate);
+	if (IS_ERR(opp) && PTR_ERR(opp) == -ERANGE)
+		opp = dev_pm_opp_find_freq_floor(dev, &opp_rate);
 	if (IS_ERR(opp)) {
-		dev_err(csi2phy->dev, "Couldn't find ceiling for %lld Hz\n",
+		dev_err(csi2phy->dev, "Couldn't find OPP for %lld Hz\n",
 			link_freq);
 		return PTR_ERR(opp);
 	}
@@ -104,9 +106,11 @@ static int phy_qcom_mipi_csi2_configure(struct phy *phy,
 	struct mipi_csi2phy_stream_cfg *stream_cfg = &csi2phy->stream_cfg;
 	int ret;
 
-	ret = phy_mipi_dphy_config_validate(dphy_cfg);
-	if (ret)
-		return ret;
+	if (!stream_cfg->is_cphy) {
+		ret = phy_mipi_dphy_config_validate(dphy_cfg);
+		if (ret)
+			return ret;
+	}
 
 	if (dphy_cfg->lanes < 1 || dphy_cfg->lanes > CSI2_MAX_DATA_LANES)
 		return -EINVAL;
@@ -278,14 +282,17 @@ static int phy_qcom_mipi_csi2_parse_routing(struct mipi_csi2phy_device *csi2phy)
 	bus_type = MEDIA_BUS_TYPE_CSI2_DPHY;
 	fwnode_property_read_u32(ep, "bus-type", &bus_type);
 
-	if (bus_type != MEDIA_BUS_TYPE_CSI2_DPHY) {
+	if (bus_type != MEDIA_BUS_TYPE_CSI2_DPHY &&
+	    bus_type != MEDIA_BUS_TYPE_CSI2_CPHY) {
 		ret = -EOPNOTSUPP;
 		dev_err(dev, "Unsupported bus-type %u\n", bus_type);
 		goto out_put;
 	}
+	stream_cfg->is_cphy = (bus_type == MEDIA_BUS_TYPE_CSI2_CPHY);
 
 	num_data_lanes = fwnode_property_count_u32(ep, "data-lanes");
-	if (num_data_lanes < 1 || num_data_lanes > CSI2_MAX_DATA_LANES) {
+	if (num_data_lanes < 1 ||
+	    num_data_lanes > (stream_cfg->is_cphy ? 3 : CSI2_MAX_DATA_LANES)) {
 		ret = -EINVAL;
 		dev_err(dev, "Invalid data-lanes count: %d\n", num_data_lanes);
 		goto out_put;
@@ -299,14 +306,17 @@ static int phy_qcom_mipi_csi2_parse_routing(struct mipi_csi2phy_device *csi2phy)
 		goto out_put;
 	}
 
-	/* lane-polarities: optional, up to num_data_lanes + 1 entries */
+	/* lane-polarities: optional, num_data_lanes (+1 for D-PHY clock lane) */
 	memset(lane_polarities, 0x00, sizeof(lane_polarities));
 	num_polarities = fwnode_property_count_u32(ep, "lane-polarities");
 	if (num_polarities > 0) {
-		if (num_polarities != stream_cfg->num_data_lanes + 1) {
+		int expected_pol = stream_cfg->num_data_lanes +
+				   (stream_cfg->is_cphy ? 0 : 1);
+
+		if (num_polarities != expected_pol) {
 			ret = -EINVAL;
-			dev_err(dev, "clock+data-lane %d/polarities %d mismatch\n",
-				stream_cfg->num_data_lanes + 1, num_polarities);
+			dev_err(dev, "lanes %d/polarities %d mismatch\n",
+				expected_pol, num_polarities);
 			goto out_put;
 		}
 
@@ -319,18 +329,20 @@ static int phy_qcom_mipi_csi2_parse_routing(struct mipi_csi2phy_device *csi2phy)
 	}
 
 	csi2phy->stream_cfg.lane_cfg.clk.pos = CSI2_DEFAULT_CLK_LANE;
-	csi2phy->stream_cfg.lane_cfg.clk.pol = lane_polarities[0];
+	csi2phy->stream_cfg.lane_cfg.clk.pol = stream_cfg->is_cphy ? 0 : lane_polarities[0];
 
 	for (i = 0; i < csi2phy->stream_cfg.num_data_lanes; i++) {
-		if (data_lanes[i] < 1 || data_lanes[i] > CSI2_MAX_DATA_LANES) {
+		if (data_lanes[i] < 1 ||
+		    data_lanes[i] > (stream_cfg->is_cphy ? 3 : CSI2_MAX_DATA_LANES)) {
 			dev_err(dev, "Invalid lane %d\n", data_lanes[i]);
 			ret = -EINVAL;
 			goto out_put;
 		}
 
-		/* Convert data-lanes = <1 2 3 4> to bit positions */
+		/* Convert data-lanes = <1 2 3 [4]> to bit positions */
 		csi2phy->stream_cfg.lane_cfg.data[i].pos = data_lanes[i] - 1;
-		csi2phy->stream_cfg.lane_cfg.data[i].pol = lane_polarities[i + 1];
+		csi2phy->stream_cfg.lane_cfg.data[i].pol =
+			lane_polarities[stream_cfg->is_cphy ? i : i + 1];
 	}
 
 	ret = 0;

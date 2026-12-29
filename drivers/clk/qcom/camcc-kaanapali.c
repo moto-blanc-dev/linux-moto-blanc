@@ -2606,6 +2606,14 @@ static const u32 cam_cc_kaanapali_critical_cbcrs[] = {
 	0x21368, /* CAM_CC_SLEEP_CLK */
 };
 
+static const u32 cam_cc_alor_critical_cbcrs[] = {
+	0x21308, /* CAM_CC_CAMNOC_XO_CLK_EN */
+	0x21398, /* CAM_CC_DRV_AHB_CLK */
+	0x21390, /* CAM_CC_DRV_XO_CLK */
+	0x21364, /* CAM_CC_GDSC_CLK */
+	0x21368, /* CAM_CC_SLEEP_CLK */
+};
+
 static const struct regmap_config cam_cc_kaanapali_regmap_config = {
 	.reg_bits = 32,
 	.reg_stride = 4,
@@ -2621,6 +2629,13 @@ static const struct qcom_cc_driver_data cam_cc_kaanapali_driver_data = {
 	.num_clk_cbcrs = ARRAY_SIZE(cam_cc_kaanapali_critical_cbcrs),
 };
 
+static const struct qcom_cc_driver_data cam_cc_alor_driver_data = {
+	.alpha_plls = cam_cc_kaanapali_plls,
+	.num_alpha_plls = ARRAY_SIZE(cam_cc_kaanapali_plls),
+	.clk_cbcrs = cam_cc_alor_critical_cbcrs,
+	.num_clk_cbcrs = ARRAY_SIZE(cam_cc_alor_critical_cbcrs),
+};
+
 static const struct qcom_cc_desc cam_cc_kaanapali_desc = {
 	.config = &cam_cc_kaanapali_regmap_config,
 	.clks = cam_cc_kaanapali_clocks,
@@ -2633,7 +2648,20 @@ static const struct qcom_cc_desc cam_cc_kaanapali_desc = {
 	.driver_data = &cam_cc_kaanapali_driver_data,
 };
 
+static const struct qcom_cc_desc cam_cc_alor_desc = {
+	.config = &cam_cc_kaanapali_regmap_config,
+	.clks = cam_cc_kaanapali_clocks,
+	.num_clks = ARRAY_SIZE(cam_cc_kaanapali_clocks),
+	.resets = cam_cc_kaanapali_resets,
+	.num_resets = ARRAY_SIZE(cam_cc_kaanapali_resets),
+	.gdscs = cam_cc_kaanapali_gdscs,
+	.num_gdscs = ARRAY_SIZE(cam_cc_kaanapali_gdscs),
+	.use_rpm = true,
+	.driver_data = &cam_cc_alor_driver_data,
+};
+
 static const struct of_device_id cam_cc_kaanapali_match_table[] = {
+	{ .compatible = "qcom,alor-camcc" },
 	{ .compatible = "qcom,kaanapali-camcc" },
 	{ }
 };
@@ -2641,6 +2669,17 @@ MODULE_DEVICE_TABLE(of, cam_cc_kaanapali_match_table);
 
 static int cam_cc_kaanapali_probe(struct platform_device *pdev)
 {
+	if (of_device_is_compatible(pdev->dev.of_node, "qcom,alor-camcc")) {
+		/* SM8845 (Alor) has 2 CCIs (0..1) and 5 CSIPHYs (0..4) */
+		cam_cc_kaanapali_clocks[CAM_CC_CCI_2_CLK] = NULL;
+		cam_cc_kaanapali_clocks[CAM_CC_CCI_2_CLK_SRC] = NULL;
+		cam_cc_kaanapali_clocks[CAM_CC_CSI5PHYTIMER_CLK] = NULL;
+		cam_cc_kaanapali_clocks[CAM_CC_CSI5PHYTIMER_CLK_SRC] = NULL;
+		cam_cc_kaanapali_clocks[CAM_CC_CSIPHY5_CLK] = NULL;
+
+		return qcom_cc_probe(pdev, &cam_cc_alor_desc);
+	}
+
 	return qcom_cc_probe(pdev, &cam_cc_kaanapali_desc);
 }
 

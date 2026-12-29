@@ -273,6 +273,134 @@ phy_qcom_mipi_csi2_gen2_config_lanes(struct mipi_csi2phy_device *csi2phy,
 	}
 }
 
+/* 3nm 3PH v2.4.1 C-PHY per-trio lane init sequence (offsets relative to trio base) */
+static const struct mipi_csi2phy_lane_regs cphy_3ph_v2_4_1_regs[] = {
+	{ .reg_addr = 0x0094, .reg_data = 0x0d },
+	{ .reg_addr = 0x00f4, .reg_data = 0x00 },
+	{ .reg_addr = 0x00f8, .reg_data = 0x00 },
+	{ .reg_addr = 0x00fc, .reg_data = 0x00 },
+	{ .reg_addr = 0x00f0, .reg_data = 0xef, .delay_us = 211 },
+	{ .reg_addr = 0x0004, .reg_data = 0x00 },
+	{ .reg_addr = 0x00e4, .reg_data = 0x00 },
+	{ .reg_addr = 0x00e8, .reg_data = 0x7f },
+	{ .reg_addr = 0x00ec, .reg_data = 0x7f },
+	{ .reg_addr = 0x0018, .reg_data = 0x3e },
+	{ .reg_addr = 0x001c, .reg_data = 0x41 },
+	{ .reg_addr = 0x0020, .reg_data = 0x41 },
+	{ .reg_addr = 0x0024, .reg_data = 0x7f },
+	{ .reg_addr = 0x0028, .reg_data = 0x00 },
+	{ .reg_addr = 0x002c, .reg_data = 0x00 },
+	{ .reg_addr = 0x0064, .reg_data = 0x01 },
+	{ .reg_addr = 0x0044, .reg_data = 0xb2 },
+	{ .reg_addr = 0x0110, .reg_data = 0x35 },
+	{ .reg_addr = 0x00bc, .reg_data = 0xd0 },
+	{ .reg_addr = 0x0054, .reg_data = 0x00 },
+	{ .reg_addr = 0x0040, .reg_data = 0x00 },
+	{ .reg_addr = 0x0060, .reg_data = 0xa8 },
+	{ .reg_addr = 0x0084, .reg_data = 0x00 },
+	{ .reg_addr = 0x0090, .reg_data = 0x02 },
+};
+
+struct mipi_csi2phy_cphy_rate_cfg {
+	s64 max_sym_rate;
+	u8 r6c;
+	u8 r70;
+	u8 r78;
+	u8 r8c;
+	u8 r0c;
+	u8 r08;
+	u8 r14;
+};
+
+static const struct mipi_csi2phy_cphy_rate_cfg cphy_3ph_v2_4_1_rates[] = {
+	{  300000000LL, 0x38, 0x00, 0x5f, 0x77, 0x9e, 0x00, 0x20 },
+	{  500000000LL, 0x38, 0x00, 0x5f, 0x77, 0x66, 0x00, 0x20 },
+	{  700000000LL, 0x38, 0x00, 0x5f, 0x77, 0x4e, 0x00, 0x20 },
+	{ 1000000000LL, 0x38, 0x00, 0x5f, 0x77, 0x3c, 0x00, 0x09 },
+	{ 1200000000LL, 0x38, 0x00, 0x3f, 0x77, 0x35, 0x00, 0x09 },
+	{ 1500000000LL, 0x38, 0x00, 0x3f, 0x77, 0x2e, 0x00, 0x09 },
+	{ 1700000000LL, 0x1d, 0x00, 0x26, 0x03, 0x2a, 0x00, 0x09 },
+	{ 2000000000LL, 0x1d, 0x00, 0x26, 0x03, 0x27, 0x00, 0x00 },
+	{ 2500000000LL, 0x1d, 0x00, 0x1c, 0x03, 0x22, 0x00, 0x00 },
+	{ 3000000000LL, 0x1d, 0x00, 0x1c, 0x03, 0x20, 0x00, 0x00 },
+	{ 3500000000LL, 0x1d, 0x00, 0x0f, 0x03, 0x1e, 0x00, 0x00 },
+	{ 4000000000LL, 0x1d, 0x01, 0x0c, 0x75, 0x1c, 0x00, 0x00 },
+	{ 4500000000LL, 0x1d, 0x01, 0x09, 0x75, 0x1b, 0x00, 0x00 },
+	{ 5500000000LL, 0x3d, 0x01, 0x08, 0x75, 0x19, 0x00, 0x00 },
+	{ 6000000000LL, 0x1b, 0x02, 0x07, 0x77, 0x19, 0x00, 0x00 },
+};
+
+static int phy_qcom_mipi_csi2_cphy_enable(struct mipi_csi2phy_device *csi2phy,
+					  struct mipi_csi2phy_stream_cfg *cfg)
+{
+	const struct mipi_csi2phy_device_regs *regs = csi2phy_dev_to_regs(csi2phy);
+	struct mipi_csi2phy_lanes_cfg *lane_cfg = &cfg->lane_cfg;
+	const struct mipi_csi2phy_cphy_rate_cfg *rate;
+	u8 val = 0;
+	int i, j;
+
+	rate = &cphy_3ph_v2_4_1_rates[ARRAY_SIZE(cphy_3ph_v2_4_1_rates) - 1];
+	for (i = 0; i < ARRAY_SIZE(cphy_3ph_v2_4_1_rates); i++) {
+		if (cfg->link_freq <= cphy_3ph_v2_4_1_rates[i].max_sym_rate) {
+			rate = &cphy_3ph_v2_4_1_rates[i];
+			break;
+		}
+	}
+
+	/* 3PH reset exit */
+	writel(0x0e, csi2phy->base +
+	       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->common_regs_offset, 0));
+	udelay(10);
+
+	/* Enable C-PHY trio lanes: bits [1, 3, 5] in COMMON_CTRL5 */
+	for (i = 0; i < cfg->num_data_lanes; i++)
+		val |= BIT(lane_cfg->data[i].pos * 2 + 1);
+
+	writel(val, csi2phy->base +
+	       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->common_regs_offset, 5));
+
+	writel(0x00, csi2phy->base + regs->common_regs_offset + 0x84);
+	writel(0x0e, csi2phy->base + regs->common_regs_offset + 0x8c);
+	writel(0x7a, csi2phy->base +
+	       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->common_regs_offset, 7));
+	writel(CSIPHY_3PH_CMN_CSI_COMMON_CTRL6_COMMON_PWRDN_B, csi2phy->base +
+	       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->common_regs_offset, 6));
+
+	/* Program each active C-PHY trio (offsets 0x200, 0x600, 0xa00) */
+	for (i = 0; i < cfg->num_data_lanes; i++) {
+		u32 base_off = 0x200 + lane_cfg->data[i].pos * 0x400;
+
+		for (j = 0; j < ARRAY_SIZE(cphy_3ph_v2_4_1_regs); j++) {
+			const struct mipi_csi2phy_lane_regs *r = &cphy_3ph_v2_4_1_regs[j];
+
+			writel(r->reg_data, csi2phy->base + base_off + r->reg_addr);
+			if (r->delay_us)
+				udelay(r->delay_us);
+		}
+
+		writel(0xf1,      csi2phy->base + base_off + 0x68);
+		writel(rate->r6c, csi2phy->base + base_off + 0x6c);
+		writel(rate->r70, csi2phy->base + base_off + 0x70);
+		writel(0x00,      csi2phy->base + base_off + 0x74);
+		writel(rate->r78, csi2phy->base + base_off + 0x78);
+		writel(0x00,      csi2phy->base + base_off + 0x88);
+		writel(rate->r8c, csi2phy->base + base_off + 0x8c);
+		writel(0x02,      csi2phy->base + base_off + 0x90);
+		writel(rate->r0c, csi2phy->base + base_off + 0x0c);
+		writel(rate->r08, csi2phy->base + base_off + 0x08);
+		writel(0x00,      csi2phy->base + base_off + 0x10);
+		writel(rate->r14, csi2phy->base + base_off + 0x14);
+	}
+
+	/* Disable CSIPHY interrupts */
+	for (i = CSI_COMMON_STATUS_NUM; i < CSI_CTRL_STATUS_INDEX; i++) {
+		writel(0, csi2phy->base +
+		       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->common_regs_offset, i));
+	}
+
+	return 0;
+}
+
 static int phy_qcom_mipi_csi2_lanes_enable(struct mipi_csi2phy_device *csi2phy,
 					   struct mipi_csi2phy_stream_cfg *cfg)
 {
@@ -284,6 +412,9 @@ static int phy_qcom_mipi_csi2_lanes_enable(struct mipi_csi2phy_device *csi2phy,
 
 	if (cfg->link_freq <= 0)
 		return -EINVAL;
+
+	if (cfg->is_cphy)
+		return phy_qcom_mipi_csi2_cphy_enable(csi2phy, cfg);
 
 	settle_cnt = phy_qcom_mipi_csi2_settle_cnt_calc(cfg->link_freq, csi2phy->timer_clk_rate);
 	if (!settle_cnt)
@@ -348,6 +479,9 @@ phy_qcom_mipi_csi2_lanes_disable(struct mipi_csi2phy_device *csi2phy,
 
 	writel(0, csi2phy->base +
 	       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->common_regs_offset, 6));
+
+	if (cfg->is_cphy)
+		writel(0, csi2phy->base + regs->common_regs_offset + 0x8c);
 }
 
 static const struct mipi_csi2phy_hw_ops phy_qcom_mipi_csi2_ops_3ph_1_0 = {

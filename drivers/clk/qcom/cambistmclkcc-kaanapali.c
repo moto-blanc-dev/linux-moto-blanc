@@ -5,6 +5,7 @@
 
 #include <linux/clk-provider.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 
@@ -396,8 +397,20 @@ static const struct regmap_config cam_bist_mclk_cc_kaanapali_regmap_config = {
 
 static void cam_bist_mclk_cc_kaanapali_regs_configure(struct device *dev, struct regmap *regmap)
 {
+	unsigned int i, num_mclks = of_device_is_compatible(dev->of_node,
+							    "qcom,alor-cambistmclkcc") ? 6 : 8;
+
 	regmap_write(regmap, 0x18, 0); /* CAM_BIST_MCLK_CC_PLL0_USER_CTL_U */
 	regmap_write(regmap, 0x28, 0); /* CAM_BIST_MCLK_CC_PLL0_CONFIG_CTL_U2 */
+
+	/*
+	 * Ensure HW_CLK_CTRL (BIT(20)) is set in MCLK CFG_RCGR before
+	 * clk_rcg2_shared_init() snapshots parked_cfg, so enabling an MCLK
+	 * at its default 19.2 MHz BI_TCXO rate without a prior rate change
+	 * still allows the branch to ungate cleanly.
+	 */
+	for (i = 0; i < num_mclks; i++)
+		regmap_update_bits(regmap, 0x4004 + i * 0x1c, BIT(20), BIT(20));
 }
 
 static const struct qcom_cc_driver_data cam_bist_mclk_cc_kaanapali_driver_data = {
@@ -418,12 +431,20 @@ static const struct qcom_cc_desc cam_bist_mclk_cc_kaanapali_desc = {
 
 static const struct of_device_id cam_bist_mclk_cc_kaanapali_match_table[] = {
 	{ .compatible = "qcom,kaanapali-cambistmclkcc" },
+	{ .compatible = "qcom,alor-cambistmclkcc" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, cam_bist_mclk_cc_kaanapali_match_table);
 
 static int cam_bist_mclk_cc_kaanapali_probe(struct platform_device *pdev)
 {
+	if (of_device_is_compatible(pdev->dev.of_node, "qcom,alor-cambistmclkcc")) {
+		cam_bist_mclk_cc_kaanapali_clocks[CAM_BIST_MCLK_CC_MCLK6_CLK] = NULL;
+		cam_bist_mclk_cc_kaanapali_clocks[CAM_BIST_MCLK_CC_MCLK6_CLK_SRC] = NULL;
+		cam_bist_mclk_cc_kaanapali_clocks[CAM_BIST_MCLK_CC_MCLK7_CLK] = NULL;
+		cam_bist_mclk_cc_kaanapali_clocks[CAM_BIST_MCLK_CC_MCLK7_CLK_SRC] = NULL;
+	}
+
 	return qcom_cc_probe(pdev, &cam_bist_mclk_cc_kaanapali_desc);
 }
 

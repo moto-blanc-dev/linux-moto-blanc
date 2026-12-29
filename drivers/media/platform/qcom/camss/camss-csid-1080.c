@@ -64,12 +64,15 @@
 #define		CSI2_RX_CFG0_NUM_ACTIVE_LANES		0
 #define		CSI2_RX_CFG0_DL0_INPUT_SEL		4
 #define		CSI2_RX_CFG0_PHY_NUM_SEL		20
+#define		CSI2_RX_CFG0_PHY_TYPE_CPHY		BIT(24)
 #define		CSI2_RX_CFG0_TPG_MUX_EN			BIT(27)
 #define		CSI2_RX_CFG0_TPG_MUX_SEL		GENMASK(29, 28)
 #define		CSI2_RX_CFG0_PHY_SEL_BASE_IDX		1
 #define CSID_CSI2_RX_CFG1			0x884
 #define		CSI2_RX_CFG1_ECC_CORRECTION_EN		BIT(0)
 #define		CSI2_RX_CFG1_VC_MODE			BIT(2)
+#define		CSI2_RX_CFG1_MISR_EN			BIT(6)
+#define		CSI2_RX_CFG1_EPD_MODE_EN		BIT(8)
 
 #define MSM_CSID_MAX_SRC_STREAMS_1080		(csid_is_lite(csid) ? 4 : 5)
 
@@ -167,11 +170,15 @@ static void __csid_configure_rx(struct csid_device *csid,
 	} else {
 		val |= (phy->csiphy_id + CSI2_RX_CFG0_PHY_SEL_BASE_IDX)
 			<< CSI2_RX_CFG0_PHY_NUM_SEL;
+		if (phy->is_cphy)
+			val |= CSI2_RX_CFG0_PHY_TYPE_CPHY;
 	}
 
 	writel(val, csid->base + CSID_CSI2_RX_CFG0);
 
-	val = CSI2_RX_CFG1_ECC_CORRECTION_EN;
+	val = CSI2_RX_CFG1_ECC_CORRECTION_EN | CSI2_RX_CFG1_MISR_EN;
+	if (phy->is_cphy)
+		val |= CSI2_RX_CFG1_EPD_MODE_EN;
 	writel(val, csid->base + CSID_CSI2_RX_CFG1);
 }
 

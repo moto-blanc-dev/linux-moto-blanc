@@ -26,6 +26,7 @@ struct mipi_csi2phy_lanes_cfg {
 struct mipi_csi2phy_stream_cfg {
 	s64 link_freq;
 	u8 num_data_lanes;
+	bool is_cphy;
 	struct mipi_csi2phy_lanes_cfg lane_cfg;
 };
 
