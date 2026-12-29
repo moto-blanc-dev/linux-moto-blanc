@@ -13,6 +13,7 @@
 #define AON_WRAPPER_MVP_NOC_RESET_SYNCRST	(AON_MVP_NOC_RESET + 0x08)
 #define CPU_CS_APV_BRIDGE_SYNC_RESET		(CPU_BASE_OFFS + 0x174)
 #define MVP_NOC_RESET_REQ_MASK			0x70103
+#define MVP_NOC_RESET_REQ_MASK_1P		0x50003
 #define VPU_IDLE_BITS				0x7103
 #define WRAPPER_EFUSE_MONITOR			(WRAPPER_BASE_OFFS + 0x08)
 
@@ -22,6 +23,25 @@
 #define DISABLE_VIDEO_APV_BIT	BIT(27)
 #define DISABLE_VIDEO_VPP1_BIT	BIT(28)
 #define DISABLE_VIDEO_VPP0_BIT	BIT(29)
+
+static u32 iris_vpu4x_read_efuse(struct iris_core *core)
+{
+	u32 efuse_value = readl(core->reg_base + WRAPPER_EFUSE_MONITOR);
+
+	/*
+	 * 1-pipe VPU4x variants (e.g. SM8845 / Alor) only provide venus,
+	 * vcodec0, and vpp0 power domains; clamp unavailable domains even if
+	 * efuse bits are clear.
+	 */
+	if (core->pmdomain_tbl->num_pds <= IRIS_VPP0_HW_POWER_DOMAIN)
+		efuse_value |= DISABLE_VIDEO_VPP0_BIT;
+	if (core->pmdomain_tbl->num_pds <= IRIS_VPP1_HW_POWER_DOMAIN)
+		efuse_value |= DISABLE_VIDEO_VPP1_BIT;
+	if (core->pmdomain_tbl->num_pds <= IRIS_APV_HW_POWER_DOMAIN)
+		efuse_value |= DISABLE_VIDEO_APV_BIT;
+
+	return efuse_value;
+}
 
 static int iris_vpu4x_genpd_set_hwmode(struct iris_core *core, bool hw_mode, u32 efuse_value)
 {
@@ -223,7 +243,7 @@ static void iris_vpu4x_disable_hardware_clocks(struct iris_core *core, u32 efuse
 
 static int iris_vpu4x_power_on_hardware(struct iris_core *core)
 {
-	u32 efuse_value = readl(core->reg_base + WRAPPER_EFUSE_MONITOR);
+	u32 efuse_value = iris_vpu4x_read_efuse(core);
 	int ret;
 
 	ret = iris_enable_power_domains(core, core->pmdomain_tbl->pd_devs[IRIS_HW_POWER_DOMAIN]);
@@ -274,7 +294,9 @@ disable_hw_power_domain:
 
 static void iris_vpu4x_power_off_hardware(struct iris_core *core)
 {
-	u32 efuse_value = readl(core->reg_base + WRAPPER_EFUSE_MONITOR);
+	u32 efuse_value = iris_vpu4x_read_efuse(core);
+	u32 mvp_noc_reset_mask = (core->iris_platform_data->num_vpp_pipe == 1) ?
+				 MVP_NOC_RESET_REQ_MASK_1P : MVP_NOC_RESET_REQ_MASK;
 	bool handshake_done, handshake_busy;
 	u32 value, count = 0;
 	int ret;
@@ -316,12 +338,16 @@ static void iris_vpu4x_power_off_hardware(struct iris_core *core)
 	if (!handshake_done && handshake_busy)
 		dev_err(core->dev, "LPI handshake timeout\n");
 
-	writel(MVP_NOC_RESET_REQ_MASK, core->reg_base + AON_WRAPPER_MVP_NOC_RESET_REQ);
+	writel(0x0, core->reg_base + AON_WRAPPER_MVP_NOC_LPI_CONTROL);
+
+	writel(mvp_noc_reset_mask, core->reg_base + AON_WRAPPER_MVP_NOC_RESET_REQ);
 	ret = readl_poll_timeout(core->reg_base + AON_WRAPPER_MVP_NOC_RESET_ACK,
-				 value, value & MVP_NOC_RESET_REQ_MASK, 200, 2000);
+				 value, (value & mvp_noc_reset_mask) == mvp_noc_reset_mask,
+				 200, 2000);
 	if (ret)
 		goto disable_clocks_and_power;
 
+	writel(mvp_noc_reset_mask, core->reg_base + AON_WRAPPER_MVP_NOC_RESET_SYNCRST);
 	writel(0x0, core->reg_base + AON_WRAPPER_MVP_NOC_RESET_SYNCRST);
 	writel(0x0, core->reg_base + AON_WRAPPER_MVP_NOC_RESET_REQ);
 	ret = readl_poll_timeout(core->reg_base + AON_WRAPPER_MVP_NOC_RESET_ACK,
@@ -350,7 +376,7 @@ disable_clocks_and_power:
 
 static int iris_vpu4x_set_hwmode(struct iris_core *core)
 {
-	u32 efuse_value = readl(core->reg_base + WRAPPER_EFUSE_MONITOR);
+	u32 efuse_value = iris_vpu4x_read_efuse(core);
 
 	if (!(efuse_value & DISABLE_VIDEO_APV_BIT))
 		iris_vpu4x_ahb_sync_reset_apv(core);
@@ -358,6 +384,24 @@ static int iris_vpu4x_set_hwmode(struct iris_core *core)
 	iris_vpu4x_ahb_sync_reset_hardware(core);
 
 	return iris_vpu4x_genpd_set_hwmode(core, true, efuse_value);
+}
+
+static void iris_vpu4x_1p_program_bootup_registers(struct iris_core *core)
+{
+	/* Only Canoe v2/v3 sets SPARE_0 = 1; Alor 1-pipe requires 0. */
+	writel(0x0, core->reg_base + WRAPPER_IRIS_VCODEC_VPU_WRAPPER_SPARE_0);
+}
+
+static void iris_vpu4x_1p_set_preset_registers(struct iris_core *core)
+{
+	writel(0x0, core->reg_base + 0xb0088);
+	writel(0x33332211, core->reg_base + 0x13030);
+	writel(0x44444444, core->reg_base + 0x13034);
+	writel(0x1001, core->reg_base + 0x13038);
+	writel(0x33332211, core->reg_base + 0x13830);
+	writel(0x44444444, core->reg_base + 0x13834);
+	writel(0x1010, core->reg_base + 0x13838);
+	writel(0x99, core->reg_base + 0xa013c);
 }
 
 const struct vpu_ops iris_vpu4x_ops = {
@@ -369,5 +413,17 @@ const struct vpu_ops iris_vpu4x_ops = {
 	.calc_freq = iris_vpu3x_vpu4x_calculate_frequency,
 	.set_hwmode = iris_vpu4x_set_hwmode,
 	.set_preset_registers = iris_vpu_set_preset_registers,
+	.interrupt_init = iris_vpu_interrupt_init,
+};
+
+const struct vpu_ops iris_vpu4x_1p_ops = {
+	.power_off_hw = iris_vpu4x_power_off_hardware,
+	.power_on_hw = iris_vpu4x_power_on_hardware,
+	.power_off_controller = iris_vpu35_vpu4x_power_off_controller,
+	.power_on_controller = iris_vpu35_vpu4x_power_on_controller,
+	.program_bootup_registers = iris_vpu4x_1p_program_bootup_registers,
+	.calc_freq = iris_vpu3x_vpu4x_calculate_frequency,
+	.set_hwmode = iris_vpu4x_set_hwmode,
+	.set_preset_registers = iris_vpu4x_1p_set_preset_registers,
 	.interrupt_init = iris_vpu_interrupt_init,
 };
