@@ -912,6 +912,39 @@ config VIDEO_S5KJN5
 	  To compile this driver as a module, choose M here: the
 	  module will be called s5kjn5.
 
+config VIDEO_S5KJNS
+	tristate "Samsung S5KJNS / S5K484F sensor support"
+	depends on GPIOLIB
+	select V4L2_CCI_I2C
+	help
+	  This is a V4L2 sensor driver for Samsung S5KJNS (50MP) and
+	  S5K484F (32MP) 10-bit RAW MIPI CSI-2 camera sensors.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called s5kjns.
+
+config VIDEO_OV32D40
+	tristate "OmniVision OV32D40 sensor support"
+	depends on GPIOLIB
+	select V4L2_CCI_I2C
+	help
+	  This is a V4L2 sensor driver for OmniVision OV32D40 32MP
+	  10-bit RAW MIPI CSI-2 camera sensor.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called ov32d40.
+
+config VIDEO_SONY_LYT
+	tristate "Sony LYT-828 / LYT-600 sensor support"
+	depends on GPIOLIB
+	select V4L2_CCI_I2C
+	help
+	  This is a V4L2 sensor driver for Sony LYT-828 and LYT-600
+	  50MP 10-bit RAW MIPI CSI-2 camera sensors.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called sony-lyt.
+
 config VIDEO_SONY_STARVIS2
 	tristate "Sony Starvis 2 sensor support"
 	depends on GPIOLIB
