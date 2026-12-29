@@ -105,6 +105,8 @@ struct ipa {
 
 	unsigned long smem_iova;
 	size_t smem_size;
+	phys_addr_t smem_phys;
+	size_t smem_raw_size;
 
 	dma_addr_t zero_addr;
 	void *zero_virt;

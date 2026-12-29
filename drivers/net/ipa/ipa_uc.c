@@ -155,13 +155,13 @@ static void ipa_uc_response_hdlr(struct ipa *ipa)
 	 */
 	switch (shared->response) {
 	case IPA_UC_RESPONSE_INIT_COMPLETED:
+		dev_info(dev, "IPA uC init completed (uc_powered=%d)\n",
+			 ipa->uc_powered);
+		ipa->uc_loaded = true;
 		if (ipa->uc_powered) {
-			ipa->uc_loaded = true;
 			ipa_power_retention(ipa, true);
 			(void)pm_runtime_put_autosuspend(dev);
 			ipa->uc_powered = false;
-		} else {
-			dev_warn(dev, "unexpected init_completed response\n");
 		}
 		break;
 	default:
@@ -209,12 +209,10 @@ void ipa_uc_deconfig(struct ipa *ipa)
 void ipa_uc_power(struct ipa *ipa)
 {
 	struct device *dev = ipa->dev;
-	static bool already;
 	int ret;
 
-	if (already)
+	if (ipa->uc_loaded || ipa->uc_powered)
 		return;
-	already = true;		/* Only do this on first boot */
 
 	/* This power reference dropped in ipa_uc_response_hdlr() above */
 	ret = pm_runtime_get_sync(dev);

@@ -385,6 +385,17 @@ int ipa_mem_config(struct ipa *ipa)
 		goto err_dma_free;
 	}
 
+	/* IPA v5.5+ uC expects magic 0xABCDEF01 at start of uc_descriptor_ram */
+	if (ipa->version >= IPA_VERSION_5_5 && mem && mem->size == 0x300) {
+		__le32 *uc_desc = ipa->mem_virt + ipa->mem_offset + mem->offset;
+
+		*uc_desc = cpu_to_le32(0xabcdef01);
+	}
+
+	dev_info(dev, "IPA mem: offset=0x%x size=0x%x imem=0x%lx/%zu smem=%pa/%zu\n",
+		 ipa->mem_offset, ipa->mem_size, ipa->imem_iova, ipa->imem_size,
+		 &ipa->smem_phys, ipa->smem_raw_size);
+
 	return 0;
 
 err_dma_free:
@@ -474,7 +485,8 @@ static int ipa_imem_init(struct ipa *ipa, unsigned long addr, size_t size)
 	size = PAGE_ALIGN(size + addr - phys);
 	iova = phys;	/* We just want a direct mapping */
 
-	ret = iommu_map(domain, iova, phys, size, IOMMU_READ | IOMMU_WRITE,
+	ret = iommu_map(domain, iova, phys, size,
+			IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO,
 			GFP_KERNEL);
 	if (ret)
 		return ret;
@@ -581,13 +593,16 @@ static int ipa_smem_init(struct ipa *ipa, size_t size)
 	size = PAGE_ALIGN(size + addr - phys);
 	iova = phys;	/* We just want a direct mapping */
 
-	ret = iommu_map(domain, iova, phys, size, IOMMU_READ | IOMMU_WRITE,
+	ret = iommu_map(domain, iova, phys, size,
+			IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO,
 			GFP_KERNEL);
 	if (ret)
 		return ret;
 
 	ipa->smem_iova = iova;
 	ipa->smem_size = size;
+	ipa->smem_phys = addr;
+	ipa->smem_raw_size = actual;
 
 	return 0;
 }

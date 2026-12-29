@@ -12,6 +12,7 @@
 #include "ipa_mem.h"
 #include "ipa_modem.h"
 #include "ipa_qmi_msg.h"
+#include "ipa_uc.h"
 
 /**
  * DOC: AP/Modem QMI Handshake
@@ -142,6 +143,7 @@ static void ipa_qmi_ready(struct ipa_qmi *ipa_qmi)
 
 	/* We're ready.  Start up normal operation */
 	ipa = container_of(ipa_qmi, struct ipa, qmi);
+	dev_info(ipa->dev, "IPA QMI handshake ready; starting modem netdev\n");
 	ret = ipa_modem_start(ipa);
 	if (ret)
 		dev_err(ipa->dev, "error %d starting modem\n", ret);
@@ -192,6 +194,7 @@ static void ipa_server_indication_register(struct qmi_handle *qmi,
 				IPA_QMI_INDICATION_REGISTER_RSP_SZ,
 				ipa_indication_register_rsp_ei, &rsp);
 	if (!ret) {
+		dev_info(ipa->dev, "IPA QMI received INDICATION_REGISTER\n");
 		ipa_qmi->indication_requested = true;
 		ipa_qmi_ready(ipa_qmi);		/* We might be ready now */
 	} else {
@@ -221,6 +224,7 @@ static void ipa_server_driver_init_complete(struct qmi_handle *qmi,
 				IPA_QMI_DRIVER_INIT_COMPLETE_RSP_SZ,
 				ipa_driver_init_complete_rsp_ei, &rsp);
 	if (!ret) {
+		dev_info(ipa->dev, "IPA QMI received DRIVER_INIT_COMPLETE\n");
 		ipa_qmi->uc_ready = true;
 		ipa_qmi_ready(ipa_qmi);		/* We might be ready now */
 	} else {
@@ -284,13 +288,11 @@ init_modem_driver_req(struct ipa_qmi *ipa_qmi)
 	static struct ipa_init_modem_driver_req req;
 	const struct ipa_mem *mem;
 
+	memset(&req, 0, sizeof(req));
+
 	/* The microcontroller is initialized on the first boot */
 	req.skip_uc_load_valid = 1;
 	req.skip_uc_load = ipa->uc_loaded ? 1 : 0;
-
-	/* We only have to initialize most of it once */
-	if (req.platform_type_valid)
-		return &req;
 
 	req.platform_type_valid = 1;
 	req.platform_type = IPA_QMI_PLATFORM_TYPE_MSM_ANDROID;
@@ -380,7 +382,7 @@ init_modem_driver_req(struct ipa_qmi *ipa_qmi)
 			req.hw_stats_quota_base_addr =
 				ipa->mem_offset + mem->offset;
 			req.hw_stats_quota_size_valid = 1;
-			req.hw_stats_quota_size = ipa->mem_offset + mem->size;
+			req.hw_stats_quota_size = mem->size;
 		}
 
 		/* If the DROP stats region is defined, include it */
@@ -390,7 +392,28 @@ init_modem_driver_req(struct ipa_qmi *ipa_qmi)
 			req.hw_stats_drop_base_addr =
 				ipa->mem_offset + mem->offset;
 			req.hw_stats_drop_size_valid = 1;
-			req.hw_stats_drop_size = ipa->mem_offset + mem->size;
+			req.hw_stats_drop_size = mem->size;
+		}
+	}
+
+	if (ipa->version >= IPA_VERSION_5_5) {
+		mem = ipa_mem_find(ipa, IPA_MEM_STATS_FILTER_ROUTE);
+		if (mem && mem->size) {
+			req.hw_filter_stats_info_valid = 1;
+			req.hw_filter_stats_info.start_addr = mem->offset;
+			req.hw_filter_stats_info.size = 191 * 16;
+			req.hw_filter_stats_info.start_index = 64;
+			req.hw_filter_stats_info.end_index = 64 + 191 - 1;
+		}
+
+		if (ipa->smem_raw_size) {
+			req.smem_info_valid = 1;
+			req.smem_info.start = 0;
+			req.smem_info.size = ipa->smem_raw_size;
+
+			req.per_stats_smem_info_valid = 1;
+			req.per_stats_smem_info.start = ipa->smem_phys;
+			req.per_stats_smem_info.size = 2048;
 		}
 	}
 
@@ -421,8 +444,14 @@ static void ipa_client_init_driver_work(struct work_struct *work)
 		return;
 	}
 
+	/* Ensure IPA clocks/interconnects are awake before modem accesses IPA */
+	ipa_uc_power(ipa);
+
 	/* Send the request, and if successful wait for its response */
 	req = init_modem_driver_req(ipa_qmi);
+	dev_info(dev, "IPA QMI sending INIT_DRIVER (skip_uc=%u ep=%u smem=%u)\n",
+		 req->skip_uc_load, req->ctrl_comm_dest_end_pt,
+		 req->smem_info.size);
 	ret = qmi_send_request(qmi, &ipa_qmi->modem_sq, &txn,
 			       IPA_QMI_INIT_DRIVER, IPA_QMI_INIT_DRIVER_REQ_SZ,
 			       ipa_init_modem_driver_req_ei, req);
@@ -432,6 +461,7 @@ static void ipa_client_init_driver_work(struct work_struct *work)
 		dev_err(dev, "error %d awaiting init driver response\n", ret);
 
 	if (!ret) {
+		dev_info(dev, "IPA QMI INIT_DRIVER succeeded\n");
 		ipa_qmi->modem_ready = true;
 		ipa_qmi_ready(ipa_qmi);		/* We might be ready now */
 	} else {
