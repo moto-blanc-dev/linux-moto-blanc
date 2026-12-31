@@ -73,15 +73,18 @@
 #define GOODIX_BERLIN_THP_MAX_SEN		64
 #define GOODIX_BERLIN_THP_CAL_FRAMES		10
 #define GOODIX_BERLIN_THP_THRESH_DOWN		72
+#define GOODIX_BERLIN_THP_EDGE_THRESH_DOWN	54
 #define GOODIX_BERLIN_THP_THRESH_UP		40
 #define GOODIX_BERLIN_THP_THRESH_NEIGH		20
 #define GOODIX_BERLIN_THP_MIN_NEIGH_PEAK	24
+#define GOODIX_BERLIN_THP_EDGE_MIN_NEIGH_PEAK	16
 #define GOODIX_BERLIN_THP_MIN_CLUSTER_W		85
+#define GOODIX_BERLIN_THP_EDGE_MIN_CLUSTER_W	52
 #define GOODIX_BERLIN_THP_NEG_PERSIST_FRAMES	12 /* ~90ms before fast neg recovery */
 #define GOODIX_BERLIN_THP_NOISY_RECAL_FRAMES	8  /* ~60ms continuous noise -> recal */
 #define GOODIX_BERLIN_THP_STUCK_FRAMES		1300 /* ~10s motionless weak touch */
 #define GOODIX_BERLIN_THP_WEAK_STUCK_PEAK	140
-#define GOODIX_BERLIN_THP_EDGE_PAD_Q8		64 /* 0.25 cell */
+#define GOODIX_BERLIN_THP_EDGE_PAD_Q8		112 /* ~0.44 cell border centroid compensation */
 
 struct goodix_berlin_fw_version {
 	u8 rom_pid[6];
@@ -619,21 +622,46 @@ static void goodix_berlin_thp_reset_baseline(struct goodix_berlin_core *cd)
 	cd->thp_still_frames = 0;
 }
 
-static bool goodix_berlin_thp_near_list(const u16 *list_r, const u16 *list_c,
-					int count, int r_q8, int c_q8,
-					int max_dist_q8)
+static int goodix_berlin_thp_find_near(const u16 *list_r, const u16 *list_c,
+				       int count, int r_q8, int c_q8,
+				       int max_dist_q8)
 {
+	int best = -1;
+	int best_d = INT_MAX;
 	int i;
 
 	for (i = 0; i < count; i++) {
 		int dr = abs(r_q8 - (int)list_r[i]);
 		int dc = abs(c_q8 - (int)list_c[i]);
 
-		if (dr <= max_dist_q8 && dc <= max_dist_q8)
-			return true;
+		if (dr <= max_dist_q8 && dc <= max_dist_q8) {
+			int d = dr + dc;
+
+			if (d < best_d) {
+				best_d = d;
+				best = i;
+			}
+		}
 	}
 
-	return false;
+	return best;
+}
+
+static bool goodix_berlin_thp_near_list(const u16 *list_r, const u16 *list_c,
+					int count, int r_q8, int c_q8,
+					int max_dist_q8)
+{
+	return goodix_berlin_thp_find_near(list_r, list_c, count,
+					   r_q8, c_q8, max_dist_q8) >= 0;
+}
+
+static bool goodix_berlin_thp_is_edge_q8(int r_q8, int c_q8, int drv, int sen)
+{
+	int max_r_q8 = (drv - 1) << 8;
+	int max_c_q8 = (sen - 1) << 8;
+
+	return r_q8 <= 384 || r_q8 >= max_r_q8 - 384 ||
+	       c_q8 <= 384 || c_q8 >= max_c_q8 - 384;
 }
 
 static bool goodix_berlin_thp_near_prev(struct goodix_berlin_core *cd,
@@ -821,13 +849,16 @@ static void goodix_berlin_thp_process_frame(struct goodix_berlin_core *cd)
 
 	/* Pass 2: detect 2D local maxima in [drv x sen] mutual-cap grid */
 	for (r = 0; r < drv; r++) {
+		bool border_r = (r == 0 || r == drv - 1);
+
 		for (c = 0; c < sen; c++) {
 			int idx = r * sen + c;
 			s32 v = cd->thp_diff[idx];
+			bool border = border_r || c == 0 || c == sen - 1;
 			bool tracked = goodix_berlin_thp_near_prev(cd, r, c);
-			s32 thresh = tracked ?
-				GOODIX_BERLIN_THP_THRESH_UP :
-				GOODIX_BERLIN_THP_THRESH_DOWN;
+			s32 thresh = tracked ? GOODIX_BERLIN_THP_THRESH_UP :
+				     (border ? GOODIX_BERLIN_THP_EDGE_THRESH_DOWN :
+					       GOODIX_BERLIN_THP_THRESH_DOWN);
 			bool is_peak = true;
 			int dr, dc;
 
@@ -863,9 +894,13 @@ static void goodix_berlin_thp_process_frame(struct goodix_berlin_core *cd)
 			 * Reject isolated 1-cell EMI spikes on new touch-down:
 			 * a real finger on a ~3.8mm pitch grid always induces
 			 * measurable coupling on at least one 4-neighbor.
+			 * Border cells lose 1-2 neighbors, so relax proportionally.
 			 */
 			if (!tracked) {
 				s32 max_n4 = 0;
+				s32 min_neigh = border ?
+					GOODIX_BERLIN_THP_EDGE_MIN_NEIGH_PEAK :
+					GOODIX_BERLIN_THP_MIN_NEIGH_PEAK;
 
 				if (r > 0)
 					max_n4 = max(max_n4, cd->thp_diff[(r - 1) * sen + c]);
@@ -875,7 +910,7 @@ static void goodix_berlin_thp_process_frame(struct goodix_berlin_core *cd)
 					max_n4 = max(max_n4, cd->thp_diff[r * sen + (c - 1)]);
 				if (c + 1 < sen)
 					max_n4 = max(max_n4, cd->thp_diff[r * sen + (c + 1)]);
-				if (max_n4 < GOODIX_BERLIN_THP_MIN_NEIGH_PEAK)
+				if (max_n4 < min_neigh)
 					continue;
 			}
 
@@ -953,55 +988,95 @@ static void goodix_berlin_thp_process_frame(struct goodix_berlin_core *cd)
 						      cd->thp_prev_c,
 						      cd->thp_prev_touches,
 						      r_q8, c_q8, 512);
-		if (!tracked && sum_w < GOODIX_BERLIN_THP_MIN_CLUSTER_W)
-			continue;
+		{
+			bool border = (pr == 0 || pr == drv - 1 ||
+				       pc == 0 || pc == sen - 1);
+			s32 min_cluster = border ?
+				GOODIX_BERLIN_THP_EDGE_MIN_CLUSTER_W :
+				GOODIX_BERLIN_THP_MIN_CLUSTER_W;
 
-		confirmed = tracked ||
-			    goodix_berlin_thp_near_list(cd->thp_pend_r,
-							cd->thp_pend_c,
-							cd->thp_pend_touches,
-							r_q8, c_q8, 384);
-		if (!confirmed) {
-			if (n_next_pend < GOODIX_BERLIN_MAX_TOUCH) {
-				next_pend_r[n_next_pend] = (u16)clamp_val(r_q8, 0, 65535);
-				next_pend_c[n_next_pend] = (u16)clamp_val(c_q8, 0, 65535);
-				n_next_pend++;
-			}
-			continue;
-		}
-
-		/* Mark 5x5 region around confirmed touch so baseline stays frozen */
-		for (dr = -2; dr <= 2; dr++) {
-			int nr = pr + dr;
-
-			if (nr < 0 || nr >= drv)
+			if (!tracked && sum_w < min_cluster)
 				continue;
-			for (dc = -2; dc <= 2; dc++) {
-				int nc = pc + dc;
-
-				if (nc >= 0 && nc < sen)
-					cd->thp_mask[nr * sen + nc] = 1;
-			}
 		}
 
-		r_span = max(1, (drv - 1) * 256 -
-				2 * GOODIX_BERLIN_THP_EDGE_PAD_Q8);
-		c_span = max(1, (sen - 1) * 256 -
-				2 * GOODIX_BERLIN_THP_EDGE_PAD_Q8);
-		r_adj = clamp_val(r_q8 - GOODIX_BERLIN_THP_EDGE_PAD_Q8,
-				  0, r_span);
-		c_adj = clamp_val(c_q8 - GOODIX_BERLIN_THP_EDGE_PAD_Q8,
-				  0, c_span);
+		{
+			int pend_idx = -1;
+			s32 report_r_q8 = r_q8;
+			s32 report_c_q8 = c_q8;
 
-		x = (u32)div_u64((u64)r_adj * cd->props.max_x, (u32)r_span);
-		y = (u32)div_u64((u64)c_adj * cd->props.max_y, (u32)c_span);
+			if (!tracked) {
+				pend_idx = goodix_berlin_thp_find_near(
+					cd->thp_pend_r, cd->thp_pend_c,
+					cd->thp_pend_touches, r_q8, c_q8, 512);
+				if (pend_idx >= 0) {
+					int pr_p = cd->thp_pend_r[pend_idx];
+					int pc_p = cd->thp_pend_c[pend_idx];
+					bool edge_pend = goodix_berlin_thp_is_edge_q8(
+						pr_p, pc_p, drv, sen);
+					int max_dist = edge_pend ? 512 : 384;
 
-		touchscreen_set_mt_pos(&pos[n_touches], &cd->props, x, y);
-		new_r[n_touches] = (u16)clamp_val(r_q8, 0, 65535);
-		new_c[n_touches] = (u16)clamp_val(c_q8, 0, 65535);
-		new_peak[n_touches] = cand_v[i];
-		majors[n_touches] = (u16)clamp_val(sum_w >> 5, 1, 255);
-		n_touches++;
+					if (abs(r_q8 - pr_p) > max_dist ||
+					    abs(c_q8 - pc_p) > max_dist) {
+						pend_idx = -1;
+					} else if (edge_pend) {
+						/*
+						 * Preserve Frame-1 edge landing
+						 * position on ACTION_DOWN so
+						 * fast inward edge back-swipes
+						 * are not shifted past the
+						 * system edge gesture zone.
+						 */
+						report_r_q8 = pr_p;
+						report_c_q8 = pc_p;
+					}
+				}
+			}
+
+			confirmed = tracked || (pend_idx >= 0);
+			if (!confirmed) {
+				if (n_next_pend < GOODIX_BERLIN_MAX_TOUCH) {
+					next_pend_r[n_next_pend] = (u16)clamp_val(r_q8, 0, 65535);
+					next_pend_c[n_next_pend] = (u16)clamp_val(c_q8, 0, 65535);
+					n_next_pend++;
+				}
+				continue;
+			}
+
+			/* Mark 5x5 region around confirmed touch so baseline stays frozen */
+			for (dr = -2; dr <= 2; dr++) {
+				int nr = pr + dr;
+
+				if (nr < 0 || nr >= drv)
+					continue;
+				for (dc = -2; dc <= 2; dc++) {
+					int nc = pc + dc;
+
+					if (nc >= 0 && nc < sen)
+						cd->thp_mask[nr * sen + nc] = 1;
+				}
+			}
+
+			r_span = max(1, (drv - 1) * 256 -
+					2 * GOODIX_BERLIN_THP_EDGE_PAD_Q8);
+			c_span = max(1, (sen - 1) * 256 -
+					2 * GOODIX_BERLIN_THP_EDGE_PAD_Q8);
+			r_adj = clamp_val(report_r_q8 - GOODIX_BERLIN_THP_EDGE_PAD_Q8,
+					  0, r_span);
+			c_adj = clamp_val(report_c_q8 - GOODIX_BERLIN_THP_EDGE_PAD_Q8,
+					  0, c_span);
+
+			x = (u32)div_u64((u64)r_adj * cd->props.max_x + (r_span / 2),
+					 (u32)r_span);
+			y = (u32)div_u64((u64)c_adj * cd->props.max_y + (c_span / 2),
+					 (u32)c_span);
+
+			touchscreen_set_mt_pos(&pos[n_touches], &cd->props, x, y);
+			new_r[n_touches] = (u16)clamp_val(r_q8, 0, 65535);
+			new_c[n_touches] = (u16)clamp_val(c_q8, 0, 65535);
+			new_peak[n_touches] = cand_v[i];
+			majors[n_touches] = (u16)clamp_val(sum_w >> 5, 1, 255);
+			n_touches++;
+		}
 	}
 
 	cd->thp_pend_touches = n_next_pend;
@@ -1013,27 +1088,36 @@ static void goodix_berlin_thp_process_frame(struct goodix_berlin_core *cd)
 	/*
 	 * Pass 4: strictly bounded adaptive baseline tracking ONLY when idle
 	 * (no confirmed or pending touches). Freezing baseline during touch
-	 * prevents palm/multi-finger poisoning, and clamping step size ensures
-	 * a single glitch frame can never ratchet baseline into a ghost touch.
+	 * prevents palm/multi-finger poisoning, clamping step size prevents
+	 * glitch ratcheting, and slowing positive adaptation on border cells
+	 * prevents edge grip/hover from desensitizing back-gesture swipes.
 	 */
 	if (n_touches == 0 && n_next_pend == 0) {
-		for (i = 0; i < n; i++) {
-			s32 d = cd->thp_diff[i];
-			s32 step;
+		for (r = 0; r < drv; r++) {
+			bool border_r = (r == 0 || r == drv - 1);
 
-			if (d < -25) {
-				if (cd->thp_neg_cnt[i] < 255)
-					cd->thp_neg_cnt[i]++;
-			} else {
-				cd->thp_neg_cnt[i] = 0;
+			for (c = 0; c < sen; c++) {
+				int idx = r * sen + c;
+				s32 d = cd->thp_diff[idx];
+				bool border = border_r || c == 0 || c == sen - 1;
+				s32 step;
+
+				if (d < -25) {
+					if (cd->thp_neg_cnt[idx] < 255)
+						cd->thp_neg_cnt[idx]++;
+				} else {
+					cd->thp_neg_cnt[idx] = 0;
+				}
+
+				if (cd->thp_neg_cnt[idx] >= GOODIX_BERLIN_THP_NEG_PERSIST_FRAMES)
+					step = clamp_val(d * 8, -256, 0);
+				else if (border && d > 12)
+					step = clamp_val(d / 4, 0, 2);
+				else
+					step = clamp_val(d * 2, -32, 32);
+
+				cd->thp_base[idx] -= step;
 			}
-
-			if (cd->thp_neg_cnt[i] >= GOODIX_BERLIN_THP_NEG_PERSIST_FRAMES)
-				step = clamp_val(d * 8, -256, 0);
-			else
-				step = clamp_val(d * 2, -32, 32);
-
-			cd->thp_base[i] -= step;
 		}
 	}
 
@@ -1421,6 +1505,15 @@ static int goodix_berlin_resume(struct device *dev)
 
 EXPORT_GPL_SIMPLE_DEV_PM_OPS(goodix_berlin_pm_ops,
 			     goodix_berlin_suspend, goodix_berlin_resume);
+
+void goodix_berlin_shutdown(struct device *dev)
+{
+	struct goodix_berlin_core *cd = dev_get_drvdata(dev);
+
+	if (cd)
+		goodix_berlin_do_suspend(cd);
+}
+EXPORT_SYMBOL_GPL(goodix_berlin_shutdown);
 
 static void goodix_berlin_power_off_act(void *data)
 {

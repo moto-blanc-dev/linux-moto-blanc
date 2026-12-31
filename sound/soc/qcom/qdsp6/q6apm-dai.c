@@ -21,6 +21,8 @@
 #include <asm/div64.h>
 #include <asm/dma.h>
 #include "q6apm.h"
+#include "q6apm-voice.h"
+#include "q6apm-voice-backend.h"
 #include "q6dsp-common.h"
 
 #define DRV_NAME "q6apm-dai"
@@ -104,6 +106,7 @@ struct q6apm_dai_rtd {
 struct q6apm_dai_data {
 	struct device *dev;
 	long long sid;
+	struct q6apm_voice *voice;
 	bool use_scm_assign;
 	bool has_reserved_mem;
 	size_t reserved_buf_size;
@@ -331,6 +334,26 @@ static void event_handler_compr(uint32_t opcode, uint32_t token,
 	}
 }
 
+static const struct snd_pcm_hardware q6apm_voice_hardware = {
+	.info = SNDRV_PCM_INFO_INTERLEAVED,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE,
+	.rates = SNDRV_PCM_RATE_48000,
+	.rate_min = 48000,
+	.rate_max = 48000,
+	.channels_min = 2,
+	.channels_max = 2,
+	.buffer_bytes_max = 4096,
+	.period_bytes_min = 1024,
+	.period_bytes_max = 2048,
+	.periods_min = 2,
+	.periods_max = 2,
+};
+
+static bool q6apm_dai_voice(struct snd_pcm_substream *substream)
+{
+	return q6apm_voice_backend_link(snd_soc_substream_to_rtd(substream));
+}
+
 static int q6apm_dai_prepare(struct snd_soc_component *component,
 			     struct snd_pcm_substream *substream)
 {
@@ -340,6 +363,9 @@ static int q6apm_dai_prepare(struct snd_soc_component *component,
 	struct device *dev = component->dev;
 	struct q6apm_dai_data *pdata;
 	int ret;
+
+	if (q6apm_dai_voice(substream))
+		return 0;
 
 	pdata = snd_soc_component_get_drvdata(component);
 	if (!pdata)
@@ -549,6 +575,9 @@ static int q6apm_dai_ack(struct snd_soc_component *component, struct snd_pcm_sub
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
 
+	if (q6apm_dai_voice(substream))
+		return 0;
+
 	if (q6apm_is_graph_in_push_pull_mode(prtd->graph))
 		return 0;
 
@@ -573,6 +602,8 @@ static int q6apm_dai_ioctl(struct snd_soc_component *component,
 	int ret;
 
 	ret = snd_pcm_lib_ioctl(substream, cmd, arg);
+	if (q6apm_dai_voice(substream))
+		return ret;
 	if (ret < 0 || cmd != SNDRV_PCM_IOCTL1_RESET ||
 	    substream->stream != SNDRV_PCM_STREAM_PLAYBACK ||
 	    q6apm_is_graph_in_push_pull_mode(prtd->graph))
@@ -590,6 +621,9 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
 	int ret = 0;
+
+	if (q6apm_dai_voice(substream))
+		return 0;
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
@@ -631,6 +665,15 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 		dev_err(dev, "Drv data not found ..\n");
 		return -EINVAL;
 	}
+
+	if (q6apm_dai_voice(substream)) {
+		if (!q6apm_voice_backend_allowed(pdata->voice))
+			return -EBUSY;
+		runtime->hw = q6apm_voice_hardware;
+		return 0;
+	}
+	if (!q6apm_voice_pcm_allowed(pdata->voice))
+		return -EBUSY;
 
 	prtd = kzalloc_obj(*prtd);
 	if (prtd == NULL)
@@ -716,6 +759,9 @@ static int q6apm_dai_close(struct snd_soc_component *component,
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
 
+	if (q6apm_dai_voice(substream))
+		return 0;
+
 	if (prtd->state) {
 		/* only stop graph that is started */
 		q6apm_graph_stop(prtd->graph);
@@ -736,6 +782,9 @@ static snd_pcm_uframes_t q6apm_dai_pointer(struct snd_soc_component *component,
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
 	snd_pcm_uframes_t ptr;
+
+	if (q6apm_dai_voice(substream))
+		return 0;
 
 	if (q6apm_is_graph_in_push_pull_mode(prtd->graph)) {
 		int retries = 10;
@@ -773,6 +822,9 @@ static int q6apm_dai_hw_params(struct snd_soc_component *component,
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
+
+	if (q6apm_dai_voice(substream))
+		return 0;
 
 	prtd->pcm_size = params_buffer_bytes(params);
 	prtd->periods = params_periods(params);
@@ -844,6 +896,9 @@ static int q6apm_dai_pcm_new(struct snd_soc_component *component, struct snd_soc
 	int graph_id, ret;
 	bool is_push_pull;
 	struct snd_pcm_substream *substream = NULL;
+
+	if (q6apm_voice_backend_link(rtd))
+		return 0;
 
 	pdata = snd_soc_component_get_drvdata(component);
 	if (!pdata)
@@ -921,6 +976,9 @@ static void q6apm_dai_pcm_free(struct snd_soc_component *component, struct snd_p
 	struct q6apm_dai_data *pdata;
 	struct snd_pcm_substream *substream;
 
+	if (q6apm_voice_backend_link(pcm->private_data))
+		return;
+
 	pdata = snd_soc_component_get_drvdata(component);
 
 	substream = pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream;
@@ -956,6 +1014,8 @@ static int q6apm_dai_compr_open(struct snd_soc_component *component,
 	pdata = snd_soc_component_get_drvdata(component);
 	if (!pdata)
 		return -EINVAL;
+	if (!q6apm_voice_pcm_allowed(pdata->voice))
+		return -EBUSY;
 
 	prtd = kzalloc_obj(*prtd);
 	if (prtd == NULL)
@@ -1323,8 +1383,33 @@ static const struct snd_compress_ops q6apm_dai_compress_ops = {
 	.copy		= q6apm_compr_copy,
 };
 
+static int q6apm_dai_component_probe(struct snd_soc_component *component)
+{
+	struct q6apm_dai_data *pdata = snd_soc_component_get_drvdata(component);
+	int ret;
+
+	pdata->voice = q6apm_voice_create(component);
+	if (IS_ERR_OR_NULL(pdata->voice))
+		return PTR_ERR_OR_ZERO(pdata->voice);
+	ret = q6apm_voice_pcm_create(component);
+	if (ret) {
+		q6apm_voice_free(pdata->voice);
+		pdata->voice = NULL;
+	}
+	return ret;
+}
+
+static void q6apm_dai_component_remove(struct snd_soc_component *component)
+{
+	struct q6apm_dai_data *pdata = snd_soc_component_get_drvdata(component);
+
+	q6apm_voice_free(pdata->voice);
+}
+
 static const struct snd_soc_component_driver q6apm_fe_dai_component = {
 	.name		= DRV_NAME,
+	.probe		= q6apm_dai_component_probe,
+	.remove		= q6apm_dai_component_remove,
 	.open		= q6apm_dai_open,
 	.close		= q6apm_dai_close,
 	.prepare	= q6apm_dai_prepare,

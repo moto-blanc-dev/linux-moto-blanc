@@ -314,13 +314,15 @@ static void video_stop_streaming(struct vb2_queue *q)
 {
 	struct camss_video *video = vb2_get_drv_priv(q);
 	struct video_device *vdev = &video->vdev;
+	struct v4l2_subdev *subdevs[8];
 	struct media_entity *entity;
 	struct media_pad *pad;
-	struct v4l2_subdev *subdev;
+	unsigned int count = 0;
+	unsigned int i;
 	int ret;
 
 	entity = &vdev->entity;
-	while (1) {
+	while (count < ARRAY_SIZE(subdevs)) {
 		pad = &entity->pads[0];
 		if (!(pad->flags & MEDIA_PAD_FL_SINK))
 			break;
@@ -330,13 +332,24 @@ static void video_stop_streaming(struct vb2_queue *q)
 			break;
 
 		entity = pad->entity;
-		subdev = media_entity_to_v4l2_subdev(entity);
+		subdevs[count++] = media_entity_to_v4l2_subdev(entity);
+	}
 
-		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
+	/*
+	 * Stop the remote source sensor first so MIPI traffic ceases cleanly
+	 * before VFE write masters, CSID, and CSIPHY tear down.
+	 */
+	if (count > 0) {
+		ret = v4l2_subdev_call(subdevs[count - 1], video, s_stream, 0);
+		if (ret && ret != -ENOIOCTLCMD)
+			dev_err(video->camss->dev, "Source stream stop failed: %d\n", ret);
+	}
 
-		if (ret) {
+	for (i = 0; i + 1 < count; i++) {
+		ret = v4l2_subdev_call(subdevs[i], video, s_stream, 0);
+		if (ret && ret != -ENOIOCTLCMD) {
 			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
-			return;
+			break;
 		}
 	}
 

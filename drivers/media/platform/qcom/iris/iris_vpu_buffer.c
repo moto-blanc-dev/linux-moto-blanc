@@ -1294,6 +1294,9 @@ static u32 iris_vpu_dec_partial_size(struct iris_inst *inst)
 	u32 height = f->fmt.pix_mp.height;
 	u32 width = f->fmt.pix_mp.width;
 
+	if (inst->codec != V4L2_PIX_FMT_AV1)
+		return 0;
+
 	return hfi_buffer_ibc_av1d(width, height);
 }
 
@@ -2134,6 +2137,42 @@ static u32 hfi_vpu4x_buffer_line_vp9d(u32 frame_width, u32 frame_height, u32 _yu
 	return lb_size + dpb_obp_size;
 }
 
+static u32 hfi_vpu4x_buffer_line_av1d(u32 frame_width, u32 frame_height,
+				      bool is_opb, u32 num_vpp_pipes)
+{
+	static const u32 lut_av1d_left_line[4] = {
+		905472, 1356800, 2890752, 5778432,
+	};
+	static const u32 lut_av1d_top_line[4][2] = {
+		{ 307200,  450048 },
+		{ 499200,  713472 },
+		{ 1343488, 1800192 },
+		{ 3735552, 4648960 },
+	};
+	u32 h_res, w_res;
+
+	if (frame_height <= 1280)
+		h_res = 0;
+	else if (frame_height <= 1920)
+		h_res = 1;
+	else if (frame_height <= 4096)
+		h_res = 2;
+	else
+		h_res = 3;
+
+	if (frame_width <= 1280)
+		w_res = 0;
+	else if (frame_width <= 1920)
+		w_res = 1;
+	else if (frame_width <= 4096)
+		w_res = 2;
+	else
+		w_res = 3;
+
+	return lut_av1d_left_line[h_res] * num_vpp_pipes +
+		lut_av1d_top_line[w_res][is_opb ? 1 : 0];
+}
+
 static u32 iris_vpu4x_dec_line_size(struct iris_inst *inst)
 {
 	u32 num_vpp_pipes = inst->core->iris_platform_data->num_vpp_pipe;
@@ -2153,8 +2192,27 @@ static u32 iris_vpu4x_dec_line_size(struct iris_inst *inst)
 	else if (inst->codec == V4L2_PIX_FMT_VP9)
 		return hfi_vpu4x_buffer_line_vp9d(width, height, out_min_count, is_opb,
 						  num_vpp_pipes);
+	else if (inst->codec == V4L2_PIX_FMT_AV1)
+		return hfi_vpu4x_buffer_line_av1d(width, height, is_opb, num_vpp_pipes);
 
 	return 0;
+}
+
+static u32 hfi_vpu4x_buffer_persist_av1d(u32 max_width, u32 max_height,
+					 u32 total_ref_count)
+{
+	u32 comv_size, size;
+
+	comv_size = hfi_buffer_comv_av1d(max_width, max_height, total_ref_count);
+	size = ALIGN((SIZE_AV1D_SEQUENCE_HEADER * 2 + SIZE_AV1D_METADATA +
+		      AV1D_NUM_HW_PIC_BUF * (SIZE_AV1D_TILE_OFFSET + SIZE_AV1D_QM +
+					     SIZE_AV1D_ARP) +
+		      AV1D_NUM_FRAME_HEADERS * (SIZE_AV1D_FRAME_HEADER +
+						2 * SIZE_AV1D_PROB_TABLE) +
+		      comv_size + HDR10_HIST_EXTRADATA_SIZE +
+		      SIZE_AV1D_METADATA * AV1D_NUM_HW_PIC_BUF), DMA_ALIGNMENT);
+
+	return ALIGN(size, DMA_ALIGNMENT);
 }
 
 static u32 hfi_vpu4x_buffer_persist_h265d(u32 rpu_enabled)
@@ -2178,12 +2236,22 @@ static u32 hfi_vpu4x_buffer_persist_vp9d(void)
 
 static u32 iris_vpu4x_dec_persist_size(struct iris_inst *inst)
 {
+	struct platform_inst_caps *caps;
+
 	if (inst->codec == V4L2_PIX_FMT_H264)
 		return hfi_buffer_persist_h264d();
 	else if (inst->codec == V4L2_PIX_FMT_HEVC)
 		return hfi_vpu4x_buffer_persist_h265d(0);
 	else if (inst->codec == V4L2_PIX_FMT_VP9)
 		return hfi_vpu4x_buffer_persist_vp9d();
+	else if (inst->codec == V4L2_PIX_FMT_AV1) {
+		caps = inst->core->iris_platform_data->inst_caps;
+		if (inst->fw_caps[DRAP].value)
+			return hfi_vpu4x_buffer_persist_av1d(caps->max_frame_width,
+							     caps->max_frame_height, 16);
+		else
+			return hfi_vpu4x_buffer_persist_av1d(0, 0, 0);
+	}
 
 	return 0;
 }
@@ -2482,6 +2550,7 @@ u32 iris_vpu4x_buf_size(struct iris_inst *inst, enum iris_buffer_type buffer_typ
 		{BUF_PERSIST,     iris_vpu4x_dec_persist_size   },
 		{BUF_DPB,         iris_vpu_dec_dpb_size         },
 		{BUF_SCRATCH_1,   iris_vpu_dec_scratch1_size    },
+		{BUF_PARTIAL,     iris_vpu_dec_partial_size     },
 	};
 
 	static const struct iris_vpu_buf_type_handle enc_internal_buf_type_handle[] = {
@@ -2616,8 +2685,9 @@ int iris_vpu_buf_count(struct iris_inst *inst, enum iris_buffer_type buffer_type
 	case BUF_SCRATCH_2:
 	case BUF_VPSS:
 	case BUF_ARP:
-	case BUF_PARTIAL:
 		return 1; /* internal buffer count needed by firmware is 1 */
+	case BUF_PARTIAL:
+		return inst->codec == V4L2_PIX_FMT_AV1 ? 1 : 0;
 	case BUF_DPB:
 		return iris_vpu_dpb_count(inst);
 	default:

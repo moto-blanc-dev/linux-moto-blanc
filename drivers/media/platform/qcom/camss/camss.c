@@ -9,6 +9,7 @@
  */
 #include <linux/clk.h>
 #include <linux/interconnect.h>
+#include <linux/iopoll.h>
 #include <linux/media-bus-format.h>
 #include <linux/media.h>
 #include <linux/module.h>
@@ -5860,7 +5861,6 @@ static int camss_configure_pd(struct camss *camss)
 	struct device *dev = camss->dev;
 	int vfepd_num;
 	int i;
-	int ret;
 
 	camss->genpd_num = of_count_phandle_with_args(dev->of_node,
 						      "power-domains",
@@ -5917,20 +5917,16 @@ static int camss_configure_pd(struct camss *camss)
 	if (!camss->genpd)
 		return -ENODEV;
 
-	camss->genpd_link = device_link_add(camss->dev, camss->genpd,
-					    DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
-					    DL_FLAG_RPM_ACTIVE);
-	if (!camss->genpd_link) {
-		ret = -EINVAL;
-		goto fail_pm;
-	}
-
+	/*
+	 * Manage camss->genpd (TITAN_TOP GDSC) directly in camss_runtime_resume
+	 * and camss_runtime_suspend instead of via a DL_FLAG_PM_RUNTIME device
+	 * link.  On Qualcomm Titan hardware (e.g. alor/kaanapali), ICC bandwidth
+	 * (MM0/MM1 on MMSS_NOC) must be voted BEFORE TITAN_TOP GDSC powers on
+	 * and dropped AFTER TITAN_TOP GDSC collapses; collapsing TITAN_TOP GDSC
+	 * after MM0/MM1 have dropped to 0 (e.g. when MDSS is suspended) wedges
+	 * AOP VCD 4 and causes subsequent MM0/MM1 AMC TCS timeouts.
+	 */
 	return 0;
-
-fail_pm:
-	dev_pm_domain_detach(camss->genpd, true);
-
-	return ret;
 }
 
 static int camss_icc_get(struct camss *camss)
@@ -6194,7 +6190,9 @@ static const struct camss_resources glymur_resources = {
 static const struct camss_resources alor_resources = {
 	.version = CAMSS_KAANAPALI,
 	.pd_name = "top",
-	.pm_clks = { "cpas_fast_ahb", "cpas_ahb", "gcc_axi_hf", "gcc_axi_hf_cloned" },
+	.pm_clks = { "cpas_fast_ahb", "cpas_ahb", "gcc_axi_hf",
+		     "gcc_axi_hf_cloned", "camnoc_rt_axi", "camnoc_nrt_axi",
+		     "qdss_debug_xo" },
 	.csid_res = csid_res_kaanapali,
 	.vfe_res = vfe_res_kaanapali,
 	.icc_res = icc_res_kaanapali,
@@ -6504,25 +6502,88 @@ MODULE_DEVICE_TABLE(of, camss_dt_match);
 
 #define CAMSS_CPU_LATENCY_US	300
 
+static void camss_qchannel_handshake(struct camss *camss, bool power_on)
+{
+	static const struct {
+		const char *name;
+		u32 ctrl;
+		u32 status;
+	} qchannels[] = {
+		{ "RT",  0xec,  0xf0  },
+		{ "NRT", 0xf4,  0xf8  },
+		{ "PDX", 0x130, 0x12c },
+	};
+	unsigned int i;
+
+	if (camss->res->version != CAMSS_KAANAPALI || !camss->top_base)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(qchannels); i++) {
+		u32 val = 0;
+		u32 target = power_on ? BIT(0) : 0;
+		int ret;
+
+		writel(power_on ? 1 : 0, camss->top_base + qchannels[i].ctrl);
+
+		ret = readl_poll_timeout(camss->top_base + qchannels[i].status,
+					 val, (val & BIT(0)) == target,
+					 200, 5000);
+		if (ret) {
+			writel(1, camss->top_base + qchannels[i].ctrl);
+			if (!power_on) {
+				usleep_range(5, 10);
+				writel(0, camss->top_base + qchannels[i].ctrl);
+			}
+			ret = readl_poll_timeout(camss->top_base + qchannels[i].status,
+						 val, (val & BIT(0)) == target,
+						 200, 5000);
+			if (ret)
+				dev_dbg(camss->dev,
+					"CAMNOC %s qchannel %s qstat=0x%x\n",
+					qchannels[i].name,
+					power_on ? "on" : "off",
+					val);
+		}
+	}
+}
+
 static int __maybe_unused camss_runtime_suspend(struct device *dev)
 {
 	struct camss *camss = dev_get_drvdata(dev);
 	int i;
 	int ret;
 
+	camss_qchannel_handshake(camss, false);
+
+#if IS_ENABLED(CONFIG_PM_CLK)
+	ret = pm_clk_suspend(dev);
+	if (ret)
+		return ret;
+#endif
+
+	if (camss->genpd)
+		pm_runtime_put_sync(camss->genpd);
+
 	for (i = 0; i < camss->res->icc_path_num; i++) {
 		ret = icc_set_bw(camss->icc_path[i], 0, 0);
-		if (ret)
+		if (ret) {
+			while (i--)
+				icc_set_bw(camss->icc_path[i],
+					   camss->res->icc_res[i].icc_bw_tbl.avg,
+					   camss->res->icc_res[i].icc_bw_tbl.peak);
+			if (camss->genpd)
+				pm_runtime_resume_and_get(camss->genpd);
+#if IS_ENABLED(CONFIG_PM_CLK)
+			pm_clk_resume(dev);
+#endif
+			camss_qchannel_handshake(camss, true);
 			return ret;
+		}
 	}
 
 	cpu_latency_qos_remove_request(&camss->cpu_latency);
 
-#if IS_ENABLED(CONFIG_PM_CLK)
-	return pm_clk_suspend(dev);
-#else
 	return 0;
-#endif
 }
 
 static int __maybe_unused camss_runtime_resume(struct device *dev)
@@ -6532,12 +6593,6 @@ static int __maybe_unused camss_runtime_resume(struct device *dev)
 	int i;
 	int ret;
 
-#if IS_ENABLED(CONFIG_PM_CLK)
-	ret = pm_clk_resume(dev);
-	if (ret)
-		return ret;
-#endif
-
 	cpu_latency_qos_add_request(&camss->cpu_latency,
 				    CAMSS_CPU_LATENCY_US);
 
@@ -6546,10 +6601,36 @@ static int __maybe_unused camss_runtime_resume(struct device *dev)
 				 icc_res[i].icc_bw_tbl.avg,
 				 icc_res[i].icc_bw_tbl.peak);
 		if (ret) {
+			while (i--)
+				icc_set_bw(camss->icc_path[i], 0, 0);
 			cpu_latency_qos_remove_request(&camss->cpu_latency);
 			return ret;
 		}
 	}
+
+	if (camss->genpd) {
+		ret = pm_runtime_resume_and_get(camss->genpd);
+		if (ret < 0) {
+			for (i = 0; i < camss->res->icc_path_num; i++)
+				icc_set_bw(camss->icc_path[i], 0, 0);
+			cpu_latency_qos_remove_request(&camss->cpu_latency);
+			return ret;
+		}
+	}
+
+#if IS_ENABLED(CONFIG_PM_CLK)
+	ret = pm_clk_resume(dev);
+	if (ret) {
+		if (camss->genpd)
+			pm_runtime_put_sync(camss->genpd);
+		for (i = 0; i < camss->res->icc_path_num; i++)
+			icc_set_bw(camss->icc_path[i], 0, 0);
+		cpu_latency_qos_remove_request(&camss->cpu_latency);
+		return ret;
+	}
+#endif
+
+	camss_qchannel_handshake(camss, true);
 
 	return 0;
 }

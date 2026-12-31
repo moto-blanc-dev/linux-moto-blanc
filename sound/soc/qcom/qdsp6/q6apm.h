@@ -59,6 +59,8 @@ struct q6apm {
 	struct gpr_ibasic_rsp_result_t result;
 
 	struct mutex cmd_lock;
+	/* Serialize graph creation and hostless ownership against media mapping. */
+	struct mutex graph_lock;
 	struct mutex lock;
 	uint32_t state;
 
@@ -68,6 +70,8 @@ struct q6apm {
 	struct idr sub_graphs_idr;
 	struct idr containers_idr;
 	struct idr modules_idr;
+	const void *hostless_owner; /* Protected by graph_lock. */
+	bool topology_uncertain;
 };
 
 struct audio_buffer {

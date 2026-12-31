@@ -6,7 +6,9 @@
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/interconnect.h>
+#include <linux/io.h>
 #include <linux/irq.h>
 #include <linux/irqchip.h>
 #include <linux/irqdesc.h>
@@ -44,6 +46,7 @@ struct msm_mdss {
 	struct icc_path *mdp_path[2];
 	u32 num_mdp_paths;
 	struct icc_path *reg_bus_path;
+	bool skip_ubwc_setup;
 };
 
 static int msm_mdss_parse_data_bus_icc_path(struct device *dev,
@@ -277,7 +280,7 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 	 * Register access requires MDSS_MDP_CLK, which is not enabled by the
 	 * mdss on mdp5 hardware. Skip it for now.
 	 */
-	if (msm_mdss->is_mdp5 || !msm_mdss->mdss_data)
+	if (msm_mdss->is_mdp5 || !msm_mdss->mdss_data || msm_mdss->skip_ubwc_setup)
 		return 0;
 
 	hw_rev = readl_relaxed(msm_mdss->mmio + REG_MDSS_HW_VERSION);
@@ -378,16 +381,221 @@ static int mdp5_mdss_parse_clock(struct platform_device *pdev, struct clk_bulk_d
 	return num_clocks;
 }
 
+static int msm_mdss_dsi_send_lp_cmd(void __iomem *dsi_base, u8 *buf,
+				    dma_addr_t dma_addr, const u8 *pkt,
+				    u32 len)
+{
+	u32 ctrl, dma_ctrl, trig, intr;
+	int i;
+
+	memcpy(buf, pkt, len);
+	wmb();
+
+	/* Ensure DSI internal clocks are active for LP command transfer */
+	writel(0x23f, dsi_base + 0x118);
+
+	/* Select LP command DMA from memory, non-broadcast */
+	dma_ctrl = readl(dsi_base + 0x038);
+	dma_ctrl &= ~BIT(31);
+	dma_ctrl |= BIT(28) | BIT(26);
+	writel(dma_ctrl, dsi_base + 0x038);
+
+	/* SW trigger for DMA, no TE wait, MDP trigger disabled */
+	trig = 0x4;
+	writel(trig, dsi_base + 0x080);
+
+	/* Keep existing lanes enabled and ensure CMD mode + controller enabled */
+	ctrl = readl(dsi_base + 0x000);
+	writel(ctrl | BIT(2) | BIT(0), dsi_base + 0x000);
+
+	/* Clear any stale CMD_DMA_DONE status without enabling IRQ output */
+	writel(BIT(0), dsi_base + 0x10c);
+	wmb();
+
+	writel((u32)dma_addr, dsi_base + 0x044);
+	writel(len, dsi_base + 0x048);
+	wmb();
+	writel(1, dsi_base + 0x08c);
+	wmb();
+
+	for (i = 0; i < 500; i++) {
+		intr = readl(dsi_base + 0x10c);
+		if (intr & BIT(0)) {
+			writel(BIT(0), dsi_base + 0x10c);
+			return 0;
+		}
+		udelay(100);
+	}
+
+	return -ETIMEDOUT;
+}
+
+static void msm_mdss_quiesce_kaanapali_splash(struct device *dev,
+					      struct msm_mdss *mdss)
+{
+	static const phys_addr_t dsi_phys[2] = { 0x09ac0000, 0x09ac3000 };
+	static const u8 pkt_bl_zero[8] = {
+		0x03, 0x00, 0x39, 0xc0, 0x51, 0x00, 0x00, 0xff
+	};
+	static const u8 pkt_disp_off[4] = { 0x28, 0x00, 0x05, 0x80 };
+	static const u8 pkt_sleep_in[4] = { 0x10, 0x00, 0x05, 0x80 };
+	void __iomem *intf;
+	void __iomem *dsi_map[2] = { NULL, NULL };
+	u8 *dma_buf = NULL;
+	dma_addr_t dma_addr = 0;
+	u32 auto_cfg[2] = { 0, 0 }, te_en[2] = { 0, 0 };
+	u32 dsi_ctrl[2] = { 0, 0 }, dsi_clk[2] = { 0, 0 };
+	bool active_dsi[2] = { false, false };
+	bool any_intf_active = false, any_dsi_active = false;
+	int i, poll, ret;
+
+	if (!of_device_is_compatible(dev->of_node, "qcom,kaanapali-mdss"))
+		return;
+
+	/*
+	 * Resume MDSS clocks/GDSC without rewriting UBWC static registers while
+	 * bootloader continuous splash may still be active.
+	 */
+	mdss->skip_ubwc_setup = true;
+	ret = pm_runtime_resume_and_get(dev);
+	mdss->skip_ubwc_setup = false;
+	if (ret < 0)
+		return;
+
+	intf = ioremap(0x0998f000, 0x2000);
+	for (i = 0; i < 2; i++)
+		dsi_map[i] = ioremap(dsi_phys[i], 0x1000);
+
+	/*
+	 * 1. Quiesce bootloader CMD-mode autorefresh & TE on INTF_1 (DSI0) and
+	 *    INTF_2 (DSI1), and wait for any in-flight frame to finish cleanly
+	 *    into LP11.
+	 */
+	if (intf) {
+		for (i = 0; i < 2; i++) {
+			u32 off = i * 0x1000;
+			u32 vsync_cfg;
+
+			te_en[i] = readl(intf + off + 0x284);
+			auto_cfg[i] = readl(intf + off + 0x2b4);
+			if ((auto_cfg[i] & BIT(31)) || (te_en[i] & BIT(0))) {
+				any_intf_active = true;
+				vsync_cfg = readl(intf + off + 0x288);
+				writel(vsync_cfg & ~BIT(20), intf + off + 0x288);
+				writel(auto_cfg[i] & ~BIT(31), intf + off + 0x2b4);
+			}
+		}
+		if (any_intf_active) {
+			wmb();
+			for (poll = 0; poll < 35; poll++) {
+				u32 l0 = readl(intf + 0x02b0) & 0xffff;
+				u32 l1 = readl(intf + 0x12b0) & 0xffff;
+
+				if ((l0 == 0 || l0 >= 2520) &&
+				    (l1 == 0 || l1 >= 2232))
+					break;
+				usleep_range(1000, 1500);
+			}
+			msleep(10);
+			writel(0, intf + 0x0284);
+			writel(0, intf + 0x1284);
+			wmb();
+		}
+		iounmap(intf);
+	}
+
+	/*
+	 * 2. Put any bootloader-active DSI panel into Brightness=0, Display Off
+	 *    (0x28) and Sleep In (0x10) BEFORE MDSS GDSC collapse and
+	 *    DISP_CC_MDSS_CORE_BCR reset, so the OLED panel does not get left
+	 *    in DISPLAY_ON with glitched/unpowered DSI lanes during early boot.
+	 */
+	for (i = 0; i < 2; i++) {
+		void __iomem *base;
+
+		if (!dsi_map[i])
+			continue;
+		base = dsi_map[i] + 4; /* DSI_6G_REG_SHIFT */
+		dsi_ctrl[i] = readl(base + 0x000);
+		if (dsi_ctrl[i] & BIT(0)) {
+			writel(0x23f, base + 0x118);
+			wmb();
+			udelay(10);
+		}
+		dsi_clk[i] = readl(base + 0x11c);
+		if ((dsi_ctrl[i] & BIT(0)) && (dsi_clk[i] & BIT(8))) {
+			active_dsi[i] = true;
+			any_dsi_active = true;
+			for (poll = 0; poll < 20; poll++) {
+				if (!(readl(base + 0x004) & 0x6))
+					break;
+				usleep_range(1000, 1500);
+			}
+		}
+	}
+
+	dev_info(dev,
+		 "quiescing bootloader splash (intf1=0x%08x/0x%x intf2=0x%08x/0x%x dsi0=0x%08x/0x%x dsi1=0x%08x/0x%x)\n",
+		 auto_cfg[0], te_en[0], auto_cfg[1], te_en[1],
+		 dsi_ctrl[0], dsi_clk[0], dsi_ctrl[1], dsi_clk[1]);
+
+	if (any_dsi_active) {
+		if (!dev->coherent_dma_mask)
+			dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+		dma_buf = dma_alloc_coherent(dev, 64, &dma_addr,
+					     GFP_KERNEL | GFP_DMA32);
+		if (dma_buf && dma_addr <= U32_MAX) {
+			int r_bl[2] = { -1, -1 }, r_off[2] = { -1, -1 }, r_slp[2] = { -1, -1 };
+
+			for (i = 1; i >= 0; i--) {
+				if (!active_dsi[i])
+					continue;
+				r_bl[i] = msm_mdss_dsi_send_lp_cmd(dsi_map[i] + 4,
+								   dma_buf, dma_addr,
+								   pkt_bl_zero,
+								   sizeof(pkt_bl_zero));
+				r_off[i] = msm_mdss_dsi_send_lp_cmd(dsi_map[i] + 4,
+								    dma_buf, dma_addr,
+								    pkt_disp_off,
+								    sizeof(pkt_disp_off));
+			}
+			msleep(20);
+			for (i = 1; i >= 0; i--) {
+				if (!active_dsi[i])
+					continue;
+				r_slp[i] = msm_mdss_dsi_send_lp_cmd(dsi_map[i] + 4,
+								    dma_buf, dma_addr,
+								    pkt_sleep_in,
+								    sizeof(pkt_sleep_in));
+			}
+			msleep(120);
+			dev_info(dev,
+				 "bootloader DSI panel sleep (dma=0x%08x): dsi1=%d/%d/%d dsi0=%d/%d/%d\n",
+				 (u32)dma_addr,
+				 r_bl[1], r_off[1], r_slp[1],
+				 r_bl[0], r_off[0], r_slp[0]);
+		} else {
+			dev_warn(dev,
+				 "skipping early DSI panel sleep: dma alloc failed (buf=%p dma=%pad)\n",
+				 dma_buf, &dma_addr);
+		}
+		if (dma_buf)
+			dma_free_coherent(dev, 64, dma_buf, dma_addr);
+	}
+
+	for (i = 0; i < 2; i++)
+		if (dsi_map[i])
+			iounmap(dsi_map[i]);
+
+	pm_runtime_put_sync(dev);
+}
+
 static struct msm_mdss *msm_mdss_init(struct platform_device *pdev, bool is_mdp5)
 {
 	const struct msm_mdss_data *mdss_data;
 	struct msm_mdss *msm_mdss;
 	int ret;
 	int irq;
-
-	ret = msm_mdss_reset(&pdev->dev);
-	if (ret)
-		return ERR_PTR(ret);
 
 	msm_mdss = devm_kzalloc_obj(&pdev->dev, *msm_mdss);
 	if (!msm_mdss)
@@ -494,6 +702,13 @@ static int mdss_probe(struct platform_device *pdev)
 		return PTR_ERR(mdss);
 
 	platform_set_drvdata(pdev, mdss);
+
+	msm_mdss_quiesce_kaanapali_splash(dev, mdss);
+	ret = msm_mdss_reset(dev);
+	if (ret) {
+		msm_mdss_destroy(mdss);
+		return ret;
+	}
 
 	/*
 	 * MDP5/DPU based devices don't have a flat hierarchy. There is a top

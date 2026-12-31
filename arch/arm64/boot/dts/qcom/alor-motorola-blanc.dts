@@ -69,7 +69,7 @@
 		#size-cells = <2>;
 		ranges;
 
-		bootargs = "clk_ignore_unused pd_ignore_unused regulator_ignore_unused arm-smmu.disable_bypass=0 cpuidle.off=1 arm64.nosme pstore.compress=none loglevel=6 oops=panic panic=15 deferred_probe_timeout=15 rdinit=/init";
+		bootargs = "clk_ignore_unused pd_ignore_unused regulator_ignore_unused arm-smmu.disable_bypass=0 arm64.nosme pstore.compress=none loglevel=3 quiet oops=panic panic=15 deferred_probe_timeout=15";
 		stdout-path = "serial0:115200n8";
 
 		framebuffer0: framebuffer@fc800000 {
@@ -139,7 +139,7 @@
 
 	gpio-keys {
 		compatible = "gpio-keys";
-		pinctrl-0 = <&vol_up_n>, <&ai_assist_key_n>, <&hall_case_int_n>;
+		pinctrl-0 = <&vol_up_n>, <&ai_assist_key_n>, <&fold_hall_int_n>;
 		pinctrl-names = "default";
 
 		key-volume-up {
@@ -160,19 +160,46 @@
 			wakeup-source;
 		};
 
-		switch-fold-stow {
-			label = "Fold Hall Sensor";
+		/*
+		 * Dual Flip Hall sensors from blanc persist mot_hall_0 registry:
+		 *   dri_irq_num = 198 (primary), dri_irq_num_2 = 77 (secondary),
+		 *   active-low with pull-up, powered by L1B_E0 (vreg_l1b_1p8).
+		 * Note: tlmm 201 is moto,mmi_stow (pocket/stowed state), and
+		 * tlmm 108/199 are magnetic phone-case hall sensors.
+		 */
+		switch-fold-hall-primary {
+			label = "Fold Hall Primary";
 			linux,input-type = <EV_SW>;
 			linux,code = <SW_LID>;
-			gpios = <&tlmm 201 GPIO_ACTIVE_LOW>;
+			gpios = <&tlmm 198 GPIO_ACTIVE_LOW>;
 			debounce-interval = <15>;
 			wakeup-source;
 		};
-		/*
-		 * Note: tlmm 108 and 199 are magnetic phone-case hall sensors,
-		 * NOT hinge/tablet-mode sensors. Do not map them to SW_TABLET_MODE
-		 * or SW_DOCK because KWin uses SW_TABLET_MODE for auto-rotation.
-		 */
+
+		switch-fold-hall-secondary {
+			label = "Fold Hall Secondary";
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_MACHINE_COVER>;
+			gpios = <&tlmm 77 GPIO_ACTIVE_LOW>;
+			debounce-interval = <15>;
+			wakeup-source;
+		};
+	};
+
+	dp_aux_sbu_mux: sbu-mux {
+		compatible = "gpio-sbu-mux";
+
+		enable-gpios = <&tlmm 119 GPIO_ACTIVE_LOW>;
+		select-gpios = <&tlmm 120 GPIO_ACTIVE_HIGH>;
+
+		mode-switch;
+		orientation-switch;
+
+		port {
+			dp_aux_sbu_mux_in: endpoint {
+				remote-endpoint = <&pmic_glink_sbu>;
+			};
+		};
 	};
 
 	pmic-glink {
@@ -205,6 +232,14 @@
 
 					pmic_glink_ss_in: endpoint {
 						remote-endpoint = <&usb_dp_qmpphy_out>;
+					};
+				};
+
+				port@2 {
+					reg = <2>;
+
+					pmic_glink_sbu: endpoint {
+						remote-endpoint = <&dp_aux_sbu_mux_in>;
 					};
 				};
 			};
@@ -622,9 +657,11 @@
 
 		vreg_l1b_1p8: ldo1 {
 			regulator-name = "vreg_l1b_1p8";
-			regulator-min-microvolt = <1080000>;
-			regulator-max-microvolt = <2000000>;
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-boot-on;
+			regulator-always-on;
 		};
 
 		vreg_l2b_3p0: ldo2 {
@@ -1084,6 +1121,16 @@
 			#interrupt-cells = <2>;
 		};
 
+		pmih0108_haptics: haptics@f000 {
+			compatible = "qcom,pmih0108-haptics", "qcom,spmi-haptics";
+			reg = <0xf000>, <0xf100>;
+			reg-names = "cfg", "ptn";
+			interrupts = <0x7 0xf0 0x1 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "fifo-empty";
+			qcom,vmax-microvolt = <1500000>;
+			qcom,lra-period-us = <5880>;
+		};
+
 		pmih0108_eusb2_repeater: phy@fd00 {
 			compatible = "qcom,pm8550b-eusb2-repeater";
 			reg = <0xfd00>;
@@ -1252,7 +1299,7 @@
 
 		clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK5_CLK>;
 		assigned-clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK5_CLK>;
-		assigned-clock-rates = <19200000>;
+		assigned-clock-rates = <24000000>;
 
 		vddio-supply = <&vreg_cam_iovdd>;
 		vddd-supply = <&aw37004_2nd_ldo2>;
@@ -1264,7 +1311,7 @@
 		port {
 			cam_inner_front_out_ep: endpoint {
 				data-lanes = <1 2 3 4>;
-				link-frequencies = /bits/ 64 <400800000>;
+				link-frequencies = /bits/ 64 <900000000>;
 				remote-endpoint = <&csiphy0_in_ep>;
 			};
 		};
@@ -1411,13 +1458,18 @@
 	clock-frequency = <400000>;
 	status = "okay";
 
-	nfc@8 {
-		compatible = "st,st21nfcb-i2c";
+	st21nfc: nfc@8 {
+		compatible = "st,st21nfc";
 		reg = <0x08>;
 
-		interrupt-parent = <&tlmm>;
-		interrupts = <47 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&rpmhcc RPMH_LN_BB_CLK1>;
+		clock-names = "nfc_ref_clk";
+
+		irq-gpios = <&tlmm 47 GPIO_ACTIVE_HIGH>;
 		reset-gpios = <&tlmm 34 GPIO_ACTIVE_HIGH>;
+		clkreq-gpios = <&tlmm 35 GPIO_ACTIVE_HIGH>;
+		nvmem-cells = <&nfc_bob1_cell>;
+		nvmem-cell-names = "nfc_bob1_cell";
 
 		pinctrl-0 = <&nfc_int_active>, <&nfc_enable_active>;
 		pinctrl-names = "default";
@@ -1523,7 +1575,7 @@
 		port {
 			cam_outer_front_out_ep: endpoint {
 				data-lanes = <1 2 3 4>;
-				link-frequencies = /bits/ 64 <600000000>;
+				link-frequencies = /bits/ 64 <842400000>;
 				remote-endpoint = <&csiphy4_in_ep>;
 			};
 		};
@@ -1784,6 +1836,10 @@
 	status = "okay";
 };
 
+&mdss_dp0 {
+	status = "okay";
+};
+
 &qupv3_2 {
 	status = "okay";
 };
@@ -1854,6 +1910,21 @@
 	/* blanc SID 0 is PMK8550 (6 GPIOs, not PMK8850's 8) per live.dts */
 	compatible = "qcom,pmk8550-gpio", "qcom,spmi-gpio";
 	gpio-ranges = <&pmk8850_gpios 0 0 6>;
+};
+
+&pmk8850_rtc {
+	nvmem-cells = <&rtc_offset>;
+	nvmem-cell-names = "offset";
+};
+
+&pmk8850_sdam_2 {
+	nfc_bob1_cell: bob1-off-mode-enable@50 {
+		reg = <0x50 0x1>;
+	};
+
+	rtc_offset: rtc-offset@bc {
+		reg = <0xbc 0x4>;
+	};
 };
 
 &pcie0 {
@@ -1927,6 +1998,14 @@
 		pins = "gpio124";
 		function = "gpio";
 		bias-pull-up;
+	};
+
+	fold_hall_int_n: fold-hall-int-n-state {
+		pins = "gpio77", "gpio198";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
 	};
 
 	hall_case_int_n: hall-case-int-n-state {
@@ -2150,10 +2229,8 @@
 	/* Dual-role via pmic-glink UCSI with peripheral default for early initramfs */
 	dr_mode = "otg";
 	role-switch-default-mode = "peripheral";
-	maximum-speed = "high-speed";
-	qcom,select-utmi-as-pipe-clk;
-	phys = <&usb_hsphy>;
-	phy-names = "usb2-phy";
+	/* Board has no external SS redriver; match stock 5 Gbps SuperSpeed cap */
+	maximum-speed = "super-speed";
 	usb-psy-name = "qcom-battmgr-usb";
 	status = "okay";
 };

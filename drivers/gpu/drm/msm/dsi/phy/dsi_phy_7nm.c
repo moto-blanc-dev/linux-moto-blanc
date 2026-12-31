@@ -83,6 +83,7 @@ struct dsi_pll_7nm {
 	struct msm_dsi_phy *phy;
 
 	u64 vco_current_rate;
+	bool vco_configured;
 
 	/* protects REG_DSI_7nm_PHY_CMN_CLK_CFG0 register */
 	spinlock_t postdiv_lock;
@@ -372,6 +373,8 @@ static int dsi_pll_7nm_vco_set_rate(struct clk_hw *hw, unsigned long rate,
 	/* flush, ensure all register writes are done*/
 	wmb();
 
+	pll_7nm->vco_configured = true;
+
 	return 0;
 }
 
@@ -496,6 +499,14 @@ static int dsi_pll_7nm_vco_prepare(struct clk_hw *hw)
 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
 	int rc;
 
+	/*
+	 * During probe, clk_core_reparent_orphans() may try to prepare the VCO
+	 * while the PHY is still unconfigured by Linux (and may still be
+	 * driving bootloader continuous splash). Skip until set_rate().
+	 */
+	if (!pll_7nm->vco_configured)
+		return 0;
+
 	dsi_pll_enable_pll_bias(pll_7nm);
 	if (pll_7nm->slave)
 		dsi_pll_enable_pll_bias(pll_7nm->slave);
@@ -549,6 +560,9 @@ static void dsi_pll_7nm_vco_unprepare(struct clk_hw *hw)
 {
 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
 
+	if (!pll_7nm->phy->pll_on)
+		return;
+
 	/*
 	 * To avoid any stray glitches while abruptly powering down the PLL
 	 * make sure to gate the clock using the clock enable bit before
@@ -577,8 +591,12 @@ static unsigned long dsi_pll_7nm_vco_recalc_rate(struct clk_hw *hw,
 	u32 frac;
 	u32 dec;
 	u64 pll_freq, tmp64;
+	bool bias_was_on;
 
-	dsi_pll_enable_pll_bias(pll_7nm);
+	bias_was_on = !!(readl(pll_7nm->phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0) &
+			 DSI_7nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB);
+	if (!bias_was_on)
+		dsi_pll_enable_pll_bias(pll_7nm);
 	dec = readl(base + REG_DSI_7nm_PHY_PLL_DECIMAL_DIV_START_1);
 	dec &= 0xff;
 
@@ -603,7 +621,8 @@ static unsigned long dsi_pll_7nm_vco_recalc_rate(struct clk_hw *hw,
 	DBG("DSI PLL%d returning vco rate = %lu, dec = %x, frac = %x",
 	    pll_7nm->phy->id, (unsigned long)vco_rate, dec, frac);
 
-	dsi_pll_disable_pll_bias(pll_7nm);
+	if (!bias_was_on)
+		dsi_pll_disable_pll_bias(pll_7nm);
 
 	return (unsigned long)vco_rate;
 }

@@ -271,13 +271,16 @@ static int gpr_do_rx_callback(struct packet_router *gpr, struct apr_rx_buf *abuf
 {
 	uint16_t hdr_size, ver;
 	struct pkt_router_svc *svc = NULL;
-	struct gpr_resp_pkt resp;
+	struct gpr_resp_pkt resp = { };
 	struct gpr_hdr *hdr;
 	unsigned long flags;
 	void *buf = abuf->buf;
 	int len = abuf->len;
 	gpr_port_cb callback;
 	void *priv;
+
+	if (len < GPR_PKT_HEADER_BYTE_SIZE)
+		return -EINVAL;
 
 	hdr = buf;
 	ver = hdr->version;

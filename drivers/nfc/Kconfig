@@ -60,6 +60,17 @@ config NFC_VIRTUAL_NCI
 
 	  If unsure, say N.
 
+config NFC_ST21NFC
+	tristate "STMicroelectronics ST21NFC/ST54 I2C char driver (/dev/st21nfc)"
+	depends on I2C && GPIOLIB
+	help
+	  Say Y here to enable the STMicroelectronics ST21NFC/ST54 I2C
+	  character device driver exposing /dev/st21nfc for userspace NCI
+	  stacks such as Android NfcNci (hardware/st/nfc/st21nfc).
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called st21nfc.
+
 source "drivers/nfc/fdp/Kconfig"
 source "drivers/nfc/pn544/Kconfig"
 source "drivers/nfc/pn533/Kconfig"

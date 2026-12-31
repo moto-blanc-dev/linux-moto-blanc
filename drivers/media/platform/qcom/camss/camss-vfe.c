@@ -802,6 +802,8 @@ static void vfe_disable_output(struct vfe_line *line)
 	spin_lock_irqsave(&vfe->output_lock, flags);
 	for (i = 0; i < output->wm_num; i++)
 		vfe->res->hw_ops->vfe_wm_stop(vfe, output->wm_idx[i]);
+	if (vfe->res->hw_ops->reg_update)
+		vfe->res->hw_ops->reg_update(vfe, line->id);
 	output->gen2.active_num = 0;
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 }
@@ -861,8 +863,7 @@ void vfe_pm_domain_off(struct vfe_device *vfe)
 	if (!vfe->genpd)
 		return;
 
-	device_link_del(vfe->genpd_link);
-	vfe->genpd_link = NULL;
+	pm_runtime_put_sync(vfe->genpd);
 }
 
 /*
@@ -871,19 +872,10 @@ void vfe_pm_domain_off(struct vfe_device *vfe)
  */
 int vfe_pm_domain_on(struct vfe_device *vfe)
 {
-	struct camss *camss = vfe->camss;
-
 	if (!vfe->genpd)
 		return 0;
 
-	vfe->genpd_link = device_link_add(camss->dev, vfe->genpd,
-					  DL_FLAG_STATELESS |
-					  DL_FLAG_PM_RUNTIME |
-					  DL_FLAG_RPM_ACTIVE);
-	if (!vfe->genpd_link)
-		return -EINVAL;
-
-	return 0;
+	return pm_runtime_resume_and_get(vfe->genpd);
 }
 
 static int vfe_match_clock_names(struct vfe_device *vfe,
@@ -1116,13 +1108,13 @@ int vfe_get(struct vfe_device *vfe)
 	mutex_lock(&vfe->power_lock);
 
 	if (vfe->power_count == 0) {
-		ret = vfe->res->hw_ops->pm_domain_on(vfe);
+		ret = pm_runtime_resume_and_get(vfe->camss->dev);
 		if (ret < 0)
 			goto error_pm_domain;
 
-		ret = pm_runtime_resume_and_get(vfe->camss->dev);
+		ret = vfe->res->hw_ops->pm_domain_on(vfe);
 		if (ret < 0)
-			goto error_domain_off;
+			goto error_camss_pm;
 
 		ret = vfe_set_clock_rates(vfe);
 		if (ret < 0)
@@ -1158,10 +1150,10 @@ error_reset:
 
 error_release_rates:
 	vfe_release_clock_rates(vfe);
-
-	pm_runtime_put_sync(vfe->camss->dev);
-error_domain_off:
 	vfe->res->hw_ops->pm_domain_off(vfe);
+
+error_camss_pm:
+	pm_runtime_put_sync(vfe->camss->dev);
 
 error_pm_domain:
 	mutex_unlock(&vfe->power_lock);
@@ -1187,8 +1179,8 @@ void vfe_put(struct vfe_device *vfe)
 		}
 		camss_disable_clocks(vfe->nclocks, vfe->clock);
 		vfe_release_clock_rates(vfe);
-		pm_runtime_put_sync(vfe->camss->dev);
 		vfe->res->hw_ops->pm_domain_off(vfe);
+		pm_runtime_put_sync(vfe->camss->dev);
 	}
 
 	vfe->power_count--;

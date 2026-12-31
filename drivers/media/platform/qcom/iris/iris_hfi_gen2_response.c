@@ -636,7 +636,10 @@ static void iris_hfi_gen2_read_input_subcr_params(struct iris_inst *inst)
 	}
 
 	inst->fw_caps[POC].value = subsc_params.pic_order_cnt;
-	inst->fw_caps[TIER].value = subsc_params.tier;
+	if (inst->codec == V4L2_PIX_FMT_AV1)
+		inst->fw_caps[TIER_AV1].value = subsc_params.tier;
+	else
+		inst->fw_caps[TIER].value = subsc_params.tier;
 
 	if (subsc_params.bit_depth == BIT_DEPTH_8)
 		inst->fw_caps[BIT_DEPTH].value = BIT_DEPTH_8;

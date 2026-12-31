@@ -19,6 +19,8 @@
 #include <media/v4l2-fwnode.h>
 #include <media/v4l2-subdev.h>
 
+#include "s5k484f-regs.h"
+
 #define S5KJNS_REG_CHIP_ID		CCI_REG16(0x0000)
 #define S5KJNS_REG_FRAME_COUNT		CCI_REG8(0x0005)
 #define S5KJNS_REG_STREAMING		CCI_REG8(0x0100)
@@ -63,7 +65,11 @@ struct s5kjns_variant {
 	u32 height;
 	u32 hts;
 	u32 vts_min;
+	u32 again_max;
+	u32 again_step;
+	u64 pixel_rate;
 	s64 link_freq;
+	bool is_s5k484f;
 };
 
 static const struct s5kjns_variant s5kjns_data = {
@@ -77,21 +83,29 @@ static const struct s5kjns_variant s5kjns_data = {
 	.height = 3072,
 	.hts = 5440,
 	.vts_min = 3272,
+	.again_max = 0x0800,
+	.again_step = 1,
+	.pixel_rate = 0,
 	.link_freq = 501000000LL,
+	.is_s5k484f = false,
 };
 
 static const struct s5kjns_variant s5k484f_data = {
 	.name = "Samsung S5K484F",
 	.chip_id = 0x484f,
-	.xvclk_rate = 19200000,
-	.extclk_reg = 0x1333,
-	.native_width = 6576,
-	.native_height = 4944,
-	.width = 3288,
-	.height = 2472,
-	.hts = 5440,
-	.vts_min = 2672,
-	.link_freq = 400800000LL,
+	.xvclk_rate = 24000000,
+	.extclk_reg = 0x1800,
+	.native_width = 6560,
+	.native_height = 4920,
+	.width = 3280,
+	.height = 2460,
+	.hts = 3640,
+	.vts_min = 5118,
+	.again_max = 0x1000,
+	.again_step = 2,
+	.pixel_rate = 560000000ULL,
+	.link_freq = 900000000LL,
+	.is_s5k484f = true,
 };
 
 static const char * const s5kjns_req_supplies[] = {
@@ -134,6 +148,9 @@ static inline struct s5kjns *sd_to_s5kjns(struct v4l2_subdev *sd)
 
 static u64 s5kjns_pixel_rate(const struct s5kjns_variant *v)
 {
+	if (v->pixel_rate)
+		return v->pixel_rate;
+
 	return div_u64((u64)v->link_freq * 2 * S5KJNS_DATA_LANES, 10);
 }
 
@@ -216,10 +233,64 @@ static int s5kjns_check_id(struct s5kjns *sensor)
 	return 0;
 }
 
+static int s5k484f_write_seq(struct regmap *regmap, u16 start_reg,
+			     const u16 *words, size_t count)
+{
+	size_t i;
+	int err = 0;
+
+	for (i = 0; i < count && !err; i++)
+		cci_write(regmap, CCI_REG16(start_reg + 2 * i), words[i], &err);
+
+	return err;
+}
+
+static int s5k484f_apply_mode(struct s5kjns *sensor)
+{
+	int err = 0;
+
+	cci_write(sensor->regmap, CCI_REG16(0xfcfc), 0x4000, &err);
+	cci_write(sensor->regmap, CCI_REG16(0x0000), 0x0000, &err);
+	cci_write(sensor->regmap, CCI_REG16(0x0000), 0x484f, &err);
+	cci_write(sensor->regmap, CCI_REG16(0x6010), 0x0001, &err);
+	if (err)
+		return err;
+	usleep_range(8000, 10000);
+
+	cci_write(sensor->regmap, CCI_REG16(0x6214), 0xff7d, &err);
+	cci_write(sensor->regmap, CCI_REG16(0x6218), 0x0000, &err);
+	cci_write(sensor->regmap, CCI_REG16(0x6226), 0x0001, &err);
+	cci_write(sensor->regmap, CCI_REG16(0x0a02), 0x0078, &err);
+	cci_write(sensor->regmap, CCI_REG16(0xfcfc), 0x2400, &err);
+	if (err)
+		return err;
+
+	err = s5k484f_write_seq(sensor->regmap, 0x7b1c, s5k484f_init_part1,
+				ARRAY_SIZE(s5k484f_init_part1));
+	if (err)
+		return err;
+
+	err = s5k484f_write_seq(sensor->regmap, 0xa3fc, s5k484f_init_part2,
+				ARRAY_SIZE(s5k484f_init_part2));
+	if (err)
+		return err;
+
+	err = cci_multi_reg_write(sensor->regmap, s5k484f_init_part3,
+				  ARRAY_SIZE(s5k484f_init_part3), NULL);
+	if (err)
+		return err;
+
+	return cci_multi_reg_write(sensor->regmap, s5k484f_mode_3280x2460,
+				   ARRAY_SIZE(s5k484f_mode_3280x2460), NULL);
+}
+
 static int s5kjns_apply_mode(struct s5kjns *sensor)
 {
 	const struct s5kjns_variant *v = sensor->variant;
 	int err = 0;
+
+	if (v->is_s5k484f)
+		return s5k484f_apply_mode(sensor);
 
 	cci_write(sensor->regmap, S5KJNS_REG_EXTCLK_FREQ, v->extclk_reg, &err);
 	cci_write(sensor->regmap, S5KJNS_REG_CSI_SIG_MODE, 0x02, &err); /* D-PHY */
@@ -333,7 +404,7 @@ static int s5kjns_init_controls(struct s5kjns *sensor)
 					     1, S5KJNS_EXPOSURE_DEFAULT);
 
 	v4l2_ctrl_new_std(hdlr, &s5kjns_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
-			  0x0020, 0x0a00, 1, 0x0020);
+			  0x0020, v->again_max, v->again_step, 0x0080);
 	v4l2_ctrl_new_std(hdlr, &s5kjns_ctrl_ops, V4L2_CID_DIGITAL_GAIN,
 			  0x0100, 0x1000, 1, 0x0100);
 	v4l2_ctrl_new_std_menu_items(hdlr, &s5kjns_ctrl_ops, V4L2_CID_TEST_PATTERN,
@@ -383,6 +454,18 @@ static int s5kjns_enable_streams(struct v4l2_subdev *sd,
 		goto err_pm;
 	}
 
+	{
+		u64 fcnt = 0, mode_sel = 0, pll_m = 0;
+
+		usleep_range(40000, 45000);
+		cci_read(sensor->regmap, S5KJNS_REG_FRAME_COUNT, &fcnt, NULL);
+		cci_read(sensor->regmap, S5KJNS_REG_STREAMING, &mode_sel, NULL);
+		cci_read(sensor->regmap, CCI_REG16(0x0306), &pll_m, NULL);
+		dev_info_ratelimited(dev, "stream on (%ux%u): fcnt=0x%02llx mode=0x%02llx pll_m=0x%04llx\n",
+				     sensor->variant->width, sensor->variant->height,
+				     fcnt, mode_sel, pll_m);
+	}
+
 	return 0;
 
 err_pm:
@@ -400,12 +483,14 @@ static int s5kjns_disable_streams(struct v4l2_subdev *sd,
 	int i;
 
 	cci_write(sensor->regmap, S5KJNS_REG_STREAMING, 0x00, NULL);
-	for (i = 0; i < 20; i++) {
+	for (i = 0; i < 30; i++) {
 		usleep_range(5000, 6000);
 		if (!cci_read(sensor->regmap, S5KJNS_REG_FRAME_COUNT, &val, NULL) &&
 		    val == 0xff)
 			break;
 	}
+	if (val != 0xff)
+		dev_warn_ratelimited(dev, "stream off timeout: fcnt=0x%02llx\n", val);
 
 	pm_runtime_put_autosuspend(dev);
 	return 0;
@@ -416,7 +501,7 @@ static void s5kjns_fill_format(const struct s5kjns_variant *v,
 {
 	fmt->width = v->width;
 	fmt->height = v->height;
-	fmt->code = MEDIA_BUS_FMT_SGBRG10_1X10;
+	fmt->code = MEDIA_BUS_FMT_SGRBG10_1X10;
 	fmt->field = V4L2_FIELD_NONE;
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
 	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
@@ -430,7 +515,7 @@ static int s5kjns_enum_mbus_code(struct v4l2_subdev *sd,
 {
 	if (code->index != 0)
 		return -EINVAL;
-	code->code = MEDIA_BUS_FMT_SGBRG10_1X10;
+	code->code = MEDIA_BUS_FMT_SGRBG10_1X10;
 	return 0;
 }
 
@@ -440,7 +525,7 @@ static int s5kjns_enum_frame_size(struct v4l2_subdev *sd,
 {
 	struct s5kjns *sensor = sd_to_s5kjns(sd);
 
-	if (fse->code != MEDIA_BUS_FMT_SGBRG10_1X10 || fse->index != 0)
+	if (fse->code != MEDIA_BUS_FMT_SGRBG10_1X10 || fse->index != 0)
 		return -EINVAL;
 
 	fse->min_width = sensor->variant->width;

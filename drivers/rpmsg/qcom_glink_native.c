@@ -1749,7 +1749,8 @@ static void qcom_glink_rx_close_ack(struct qcom_glink *glink, unsigned int lcid)
 
 	trace_qcom_glink_cmd_close_ack_rx(glink->label, channel ? channel->name : NULL,
 					  lcid, channel ? channel->rcid : 0);
-	if (WARN(!channel, "close ack on unknown channel\n")) {
+	if (!channel) {
+		dev_dbg(glink->dev, "close ack on unknown channel %u\n", lcid);
 		spin_unlock_irqrestore(&glink->idr_lock, flags);
 		return;
 	}

@@ -28,6 +28,11 @@ enum {
 	DT_SLEEP_CLK,
 };
 
+/* Need to match the order of interconnects in DT binding */
+enum {
+	DT_ICC_TOP_GDSC,
+};
+
 enum {
 	P_BI_TCXO,
 	P_CAM_CC_PLL0_OUT_EVEN,
@@ -2385,6 +2390,8 @@ static struct gdsc cam_cc_titan_top_gdsc = {
 	},
 	.pwrsts = PWRSTS_OFF_ON,
 	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE,
+	.needs_icc = true,
+	.icc_path_index = DT_ICC_TOP_GDSC,
 };
 
 static struct gdsc cam_cc_ipe_0_gdsc = {
@@ -2629,11 +2636,18 @@ static const struct qcom_cc_driver_data cam_cc_kaanapali_driver_data = {
 	.num_clk_cbcrs = ARRAY_SIZE(cam_cc_kaanapali_critical_cbcrs),
 };
 
+static void cam_cc_alor_regs_configure(struct device *dev, struct regmap *regmap)
+{
+	/* Enable CAMNOC NRT AXI dynamic clock domain (DCD), matching stock camcc-alor */
+	regmap_write(regmap, 0x212f4, 0xc1);
+}
+
 static const struct qcom_cc_driver_data cam_cc_alor_driver_data = {
 	.alpha_plls = cam_cc_kaanapali_plls,
 	.num_alpha_plls = ARRAY_SIZE(cam_cc_kaanapali_plls),
 	.clk_cbcrs = cam_cc_alor_critical_cbcrs,
 	.num_clk_cbcrs = ARRAY_SIZE(cam_cc_alor_critical_cbcrs),
+	.clk_regs_configure = cam_cc_alor_regs_configure,
 };
 
 static const struct qcom_cc_desc cam_cc_kaanapali_desc = {

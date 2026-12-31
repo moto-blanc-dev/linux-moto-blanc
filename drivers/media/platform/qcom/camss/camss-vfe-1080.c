@@ -6,6 +6,7 @@
  *
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
+#include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -125,6 +126,7 @@ static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
 {
 	wm = RDI_WM(wm);
 	writel(0, vfe->base + VFE_BUS_WM_CFG(wm));
+	writel(0, vfe->base + VFE_BUS_WM_CGC_OVERRIDE);
 }
 
 static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
@@ -188,7 +190,8 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 
 static int vfe_halt(struct vfe_device *vfe)
 {
-	/* rely on vfe_disable_output() to stop the VFE */
+	/* Allow any in-flight CAMNOC AXI writes to drain before clocks/ICC drop. */
+	usleep_range(5000, 8000);
 	return 0;
 }
 

@@ -5,6 +5,7 @@
 
 #include <linux/clk.h>
 #include <linux/interconnect.h>
+#include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_opp.h>
@@ -229,11 +230,11 @@ static int iris_register_video_device(struct iris_core *core, enum domain_type t
 		goto err_vdev_release;
 	}
 
+	video_set_drvdata(vdev, core);
+
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
 	if (ret)
 		goto err_vdev_release;
-
-	video_set_drvdata(vdev, core);
 
 	return 0;
 
@@ -375,6 +376,7 @@ err_unresv_iova_region:
 static int __maybe_unused iris_pm_suspend(struct device *dev)
 {
 	struct iris_core *core;
+	bool powered_off = false;
 	int ret = 0;
 
 	core = dev_get_drvdata(dev);
@@ -384,9 +386,14 @@ static int __maybe_unused iris_pm_suspend(struct device *dev)
 		goto exit;
 
 	ret = iris_hfi_pm_suspend(core);
+	if (!ret)
+		powered_off = true;
 
 exit:
 	mutex_unlock(&core->lock);
+
+	if (powered_off)
+		synchronize_irq(core->irq);
 
 	return ret;
 }
@@ -407,6 +414,9 @@ static int __maybe_unused iris_pm_resume(struct device *dev)
 
 exit:
 	mutex_unlock(&core->lock);
+
+	if (ret)
+		synchronize_irq(core->irq);
 
 	return ret;
 }

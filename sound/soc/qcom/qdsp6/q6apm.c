@@ -2,6 +2,7 @@
 // Copyright (c) 2020, Linaro Limited
 
 #include <dt-bindings/soc/qcom,gpr.h>
+#include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
@@ -46,14 +47,23 @@ static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, ui
 	struct audioreach_graph *graph;
 	int id;
 
+	guard(mutex)(&apm->graph_lock);
+	if (READ_ONCE(apm->topology_uncertain))
+		return ERR_PTR(-EUCLEAN);
+	if (apm->hostless_owner)
+		return ERR_PTR(-EBUSY);
+
 	mutex_lock(&apm->lock);
 	graph = idr_find(&apm->graph_idr, graph_id);
-	mutex_unlock(&apm->lock);
-
 	if (graph) {
-		kref_get(&graph->refcount);
+		bool live = kref_get_unless_zero(&graph->refcount);
+
+		mutex_unlock(&apm->lock);
+		if (!live)
+			return ERR_PTR(-EBUSY);
 		return graph;
 	}
+	mutex_unlock(&apm->lock);
 
 	info = idr_find(&apm->graph_info_idr, graph_id);
 
@@ -89,7 +99,16 @@ static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, ui
 
 	kref_init(&graph->refcount);
 
-	q6apm_send_cmd_sync(apm, graph->graph, 0);
+	id = q6apm_send_cmd_sync(apm, graph->graph, 0);
+	if (id) {
+		mutex_lock(&apm->lock);
+		WRITE_ONCE(apm->topology_uncertain, true);
+		idr_remove(&apm->graph_idr, graph_id);
+		mutex_unlock(&apm->lock);
+		kfree(graph->graph);
+		kfree(graph);
+		return ERR_PTR(id);
+	}
 
 	return graph;
 }
@@ -252,6 +271,12 @@ static int __q6apm_map_memory_fixed_region(struct device *dev, unsigned int grap
 	if (IS_ERR(pkt))
 		return PTR_ERR(pkt);
 
+	guard(mutex)(&apm->graph_lock);
+	if (READ_ONCE(apm->topology_uncertain))
+		return -EUCLEAN;
+	if (apm->hostless_owner)
+		return -EBUSY;
+
 	info = idr_find(&apm->graph_info_idr, graph_id);
 	if (!info)
 		return -ENODEV;
@@ -361,6 +386,10 @@ static int __q6apm_unmap_memory_fixed_region(struct q6apm *apm, unsigned int gra
 					APM_CMD_SHARED_MEM_UNMAP_REGIONS, (graph_id | pos_mask));
 	if (IS_ERR(pkt))
 		return PTR_ERR(pkt);
+
+	guard(mutex)(&apm->graph_lock);
+	if (READ_ONCE(apm->topology_uncertain))
+		return -EUCLEAN;
 
 	info = idr_find(&apm->graph_info_idr, graph_id);
 	if (!info)
@@ -681,6 +710,8 @@ static int graph_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 		case DATA_CMD_WR_SH_MEM_EP_MEDIA_FORMAT:
 		case APM_CMD_REGISTER_MODULE_EVENTS:
 		case APM_CMD_SET_CFG:
+		case APM_CMD_REGISTER_CFG:
+		case APM_CMD_DEREGISTER_CFG:
 			graph->result.opcode = result->opcode;
 			graph->result.status = result->status;
 			if (result->status)
@@ -821,9 +852,10 @@ int q6apm_graph_close(struct q6apm_graph *graph)
 {
 	struct audioreach_graph *ar_graph = graph->ar_graph;
 
+	gpr_free_port(graph->port);
+	audioreach_graph_free_buf(graph);
 	graph->ar_graph = NULL;
 	kref_put(&ar_graph->refcount, q6apm_put_audioreach_graph);
-	gpr_free_port(graph->port);
 	kfree(graph);
 
 	return 0;
@@ -919,6 +951,7 @@ static int apm_probe(gpr_device_t *gdev)
 		return -ENOMEM;
 
 	mutex_init(&apm->lock);
+	mutex_init(&apm->graph_lock);
 	apm->dev = dev;
 	apm->gdev = gdev;
 	init_waitqueue_head(&apm->wait);
@@ -1003,6 +1036,9 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 	case GPR_BASIC_RSP_RESULT:
 		switch (result->opcode) {
 		case APM_CMD_SHARED_MEM_MAP_REGIONS:
+			if (!result->status)
+				break;
+			fallthrough;
 		case APM_CMD_GRAPH_START:
 		case APM_CMD_GRAPH_OPEN:
 		case APM_CMD_GRAPH_PREPARE:
@@ -1010,6 +1046,8 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 		case APM_CMD_GRAPH_FLUSH:
 		case APM_CMD_GRAPH_STOP:
 		case APM_CMD_SET_CFG:
+		case APM_CMD_REGISTER_CFG:
+		case APM_CMD_DEREGISTER_CFG:
 			apm->result.opcode = result->opcode;
 			apm->result.status = result->status;
 			if (result->status)

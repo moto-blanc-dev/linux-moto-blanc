@@ -18,6 +18,8 @@
 #include <media/v4l2-fwnode.h>
 #include <media/v4l2-subdev.h>
 
+#include "ov32d40-regs.h"
+
 #define OV32D40_REG_STREAMING		CCI_REG8(0x0100)
 #define OV32D40_REG_SW_RESET		CCI_REG8(0x0103)
 #define OV32D40_REG_CHIP_ID		CCI_REG24(0x300a)
@@ -29,17 +31,25 @@
 
 #define OV32D40_XVCLK_RATE		19200000
 #define OV32D40_DATA_LANES		4
-#define OV32D40_LINK_FREQ		600000000LL
+#define OV32D40_LINK_FREQ		842400000LL
 #define OV32D40_NATIVE_WIDTH		6592
 #define OV32D40_NATIVE_HEIGHT		4960
+#define OV32D40_PIXEL_ARRAY_LEFT	32
+#define OV32D40_PIXEL_ARRAY_TOP		32
+#define OV32D40_PIXEL_ARRAY_WIDTH	6528
+#define OV32D40_PIXEL_ARRAY_HEIGHT	4896
 #define OV32D40_WIDTH			3264
 #define OV32D40_HEIGHT			2448
-#define OV32D40_HTS			4200
-#define OV32D40_VTS_MIN			3174
+#define OV32D40_HTS			4728
+#define OV32D40_VTS_MIN			2820
 #define OV32D40_VTS_MAX			0xffff
-#define OV32D40_EXPOSURE_MIN		16
-#define OV32D40_EXPOSURE_MARGIN		32
+#define OV32D40_EXPOSURE_MIN		4
+#define OV32D40_EXPOSURE_MARGIN		12
 #define OV32D40_EXPOSURE_DEFAULT	0x0400
+/* 16-bit fixed-point in 1/256 units: Min 1.125x (288), Max 62.0x (15872) */
+#define OV32D40_AGAIN_MIN		288
+#define OV32D40_AGAIN_MAX		15872
+#define OV32D40_AGAIN_DEFAULT		1024
 
 static const char * const ov32d40_supply_names[] = {
 	"vddio",
@@ -174,8 +184,11 @@ static int ov32d40_s_ctrl(struct v4l2_ctrl *ctrl)
 				OV32D40_HEIGHT + ctrl->val, NULL);
 		break;
 	case V4L2_CID_TEST_PATTERN:
-		ret = cci_write(sensor->regmap, OV32D40_REG_TEST_PATTERN,
-				ctrl->val ? 0x01 : 0x00, NULL);
+		if (ctrl->val)
+			ret = cci_write(sensor->regmap, OV32D40_REG_TEST_PATTERN,
+					0x01, NULL);
+		else
+			ret = 0;
 		break;
 	default:
 		ret = -EINVAL;
@@ -219,7 +232,8 @@ static int ov32d40_init_controls(struct ov32d40 *sensor)
 					     OV32D40_VTS_MIN - OV32D40_EXPOSURE_MARGIN,
 					     1, OV32D40_EXPOSURE_DEFAULT);
 	v4l2_ctrl_new_std(hdlr, &ov32d40_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
-			  0x0100, 0x0f80, 1, 0x0100);
+			  OV32D40_AGAIN_MIN, OV32D40_AGAIN_MAX, 1,
+			  OV32D40_AGAIN_DEFAULT);
 	v4l2_ctrl_new_std_menu_items(hdlr, &ov32d40_ctrl_ops, V4L2_CID_TEST_PATTERN,
 				     ARRAY_SIZE(ov32d40_test_pattern_menu) - 1,
 				     0, 0, ov32d40_test_pattern_menu);
@@ -239,6 +253,30 @@ static int ov32d40_init_controls(struct ov32d40 *sensor)
 	return 0;
 }
 
+static int ov32d40_apply_mode(struct ov32d40 *sensor)
+{
+	int err = 0;
+
+	cci_write(sensor->regmap, CCI_REG8(0x1001), 0x04, &err);
+	if (err)
+		return err;
+	usleep_range(500, 1000);
+
+	cci_write(sensor->regmap, OV32D40_REG_SW_RESET, 0x01, &err);
+	if (err)
+		return err;
+	usleep_range(5000, 6000);
+
+	err = cci_multi_reg_write(sensor->regmap, ov32d40_init_regs,
+				  ARRAY_SIZE(ov32d40_init_regs), NULL);
+	if (err)
+		return err;
+	usleep_range(5000, 6000);
+
+	return cci_multi_reg_write(sensor->regmap, ov32d40_3264x2448_regs,
+				   ARRAY_SIZE(ov32d40_3264x2448_regs), NULL);
+}
+
 static int ov32d40_enable_streams(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *state,
 				  u32 pad, u64 streams_mask)
@@ -251,14 +289,30 @@ static int ov32d40_enable_streams(struct v4l2_subdev *sd,
 	if (ret < 0)
 		return ret;
 
+	ret = ov32d40_apply_mode(sensor);
+	if (ret) {
+		dev_err(dev, "failed to configure mode: %d\n", ret);
+		goto err_pm;
+	}
+
 	ret = __v4l2_ctrl_handler_setup(&sensor->ctrl_handler);
 	if (ret)
 		goto err_pm;
 
-	ret = cci_write(sensor->regmap, OV32D40_REG_STREAMING, 0x01, NULL);
+	ret = cci_multi_reg_write(sensor->regmap, ov32d40_streamon_regs,
+				  ARRAY_SIZE(ov32d40_streamon_regs), NULL);
 	if (ret) {
 		dev_err(dev, "failed to start streaming: %d\n", ret);
 		goto err_pm;
+	}
+
+	{
+		u64 mode_sel = 0;
+
+		usleep_range(30000, 35000);
+		cci_read(sensor->regmap, OV32D40_REG_STREAMING, &mode_sel, NULL);
+		dev_info_ratelimited(dev, "stream on (%ux%u): mode=0x%02llx\n",
+				     OV32D40_WIDTH, OV32D40_HEIGHT, mode_sel);
 	}
 
 	return 0;
@@ -274,7 +328,10 @@ static int ov32d40_disable_streams(struct v4l2_subdev *sd,
 {
 	struct ov32d40 *sensor = sd_to_ov32d40(sd);
 
-	cci_write(sensor->regmap, OV32D40_REG_STREAMING, 0x00, NULL);
+	cci_multi_reg_write(sensor->regmap, ov32d40_streamoff_regs,
+			    ARRAY_SIZE(ov32d40_streamoff_regs), NULL);
+	/* Allow current frame (~34 ms at 29 fps) to finish before VFE teardown. */
+	usleep_range(35000, 40000);
 	pm_runtime_put_autosuspend(sd->dev);
 	return 0;
 }
@@ -335,6 +392,11 @@ static int ov32d40_get_selection(struct v4l2_subdev *sd,
 	case V4L2_SEL_TGT_CROP:
 	case V4L2_SEL_TGT_CROP_DEFAULT:
 	case V4L2_SEL_TGT_CROP_BOUNDS:
+		sel->r.left = OV32D40_PIXEL_ARRAY_LEFT;
+		sel->r.top = OV32D40_PIXEL_ARRAY_TOP;
+		sel->r.width = OV32D40_PIXEL_ARRAY_WIDTH;
+		sel->r.height = OV32D40_PIXEL_ARRAY_HEIGHT;
+		return 0;
 	case V4L2_SEL_TGT_NATIVE_SIZE:
 		sel->r.left = 0;
 		sel->r.top = 0;

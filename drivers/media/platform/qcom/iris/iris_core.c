@@ -3,6 +3,7 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/interrupt.h>
 #include <linux/pm_runtime.h>
 
 #include "iris_core.h"
@@ -13,6 +14,7 @@
 
 void iris_core_deinit(struct iris_core *core)
 {
+	bool powered_off = false;
 	int ret;
 
 	ret = pm_runtime_resume_and_get(core->dev);
@@ -21,13 +23,18 @@ void iris_core_deinit(struct iris_core *core)
 	if (core->state != IRIS_CORE_DEINIT) {
 		iris_fw_unload(core);
 
-		if (!ret)
+		if (!ret) {
 			iris_vpu_power_off(core);
+			powered_off = true;
+		}
 
 		iris_hfi_queues_deinit(core);
 		core->state = IRIS_CORE_DEINIT;
 	}
 	mutex_unlock(&core->lock);
+
+	if (powered_off)
+		synchronize_irq(core->irq);
 
 	if (!ret)
 		pm_runtime_put_sync(core->dev);
@@ -53,6 +60,7 @@ static int iris_wait_for_system_response(struct iris_core *core)
 int iris_core_init(struct iris_core *core)
 {
 	const struct vpu_ops *vpu_ops = core->iris_platform_data->vpu_ops;
+	bool powered_off = false;
 	int ret;
 
 	mutex_lock(&core->lock);
@@ -104,12 +112,16 @@ error_unload_fw:
 	iris_fw_unload(core);
 error_power_off:
 	iris_vpu_power_off(core);
+	powered_off = true;
 error_queue_deinit:
 	iris_hfi_queues_deinit(core);
 error:
 	core->state = IRIS_CORE_DEINIT;
 exit:
 	mutex_unlock(&core->lock);
+
+	if (powered_off)
+		synchronize_irq(core->irq);
 
 	return ret;
 }

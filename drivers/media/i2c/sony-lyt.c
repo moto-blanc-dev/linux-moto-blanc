@@ -53,6 +53,9 @@
 #define SONY_LYT_EXPOSURE_MIN		4
 #define SONY_LYT_EXPOSURE_MARGIN	24
 #define SONY_LYT_EXPOSURE_DEFAULT	0x0400
+/* Linear 1/16x V4L2 analogue gain mapped to Sony 14-bit SMIA 16384/(16384-X) */
+#define SONY_LYT_AGAIN_MIN		16
+#define SONY_LYT_AGAIN_DEFAULT		64
 
 struct sony_lyt_mode {
 	u32 width;
@@ -67,19 +70,13 @@ struct sony_lyt_variant {
 	const char *name;
 	u16 chip_id;
 	s64 link_freq;
+	u32 again_max;
+	u16 again_reg_max;
 	const struct sony_lyt_mode *modes;
 	unsigned int num_modes;
 };
 
 static const struct sony_lyt_mode lyt828_modes[] = {
-	{
-		.width = 8192,
-		.height = 6144,
-		.hts = 9424,
-		.vts_min = 10298,
-		.binning_mode = 0x00,
-		.binning_type = 0x11,
-	},
 	{
 		.width = 4096,
 		.height = 3072,
@@ -88,17 +85,17 @@ static const struct sony_lyt_mode lyt828_modes[] = {
 		.binning_mode = 0x01,
 		.binning_type = 0x22,
 	},
-};
-
-static const struct sony_lyt_mode lyt600_modes[] = {
 	{
 		.width = 8192,
 		.height = 6144,
-		.hts = 8960,
-		.vts_min = 6500,
+		.hts = 9424,
+		.vts_min = 10298,
 		.binning_mode = 0x00,
 		.binning_type = 0x11,
 	},
+};
+
+static const struct sony_lyt_mode lyt600_modes[] = {
 	{
 		.width = 4096,
 		.height = 3072,
@@ -107,12 +104,22 @@ static const struct sony_lyt_mode lyt600_modes[] = {
 		.binning_mode = 0x01,
 		.binning_type = 0x22,
 	},
+	{
+		.width = 8192,
+		.height = 6144,
+		.hts = 8960,
+		.vts_min = 6500,
+		.binning_mode = 0x00,
+		.binning_type = 0x11,
+	},
 };
 
 static const struct sony_lyt_variant sony_lyt828_data = {
 	.name = "Sony LYT-828",
 	.chip_id = 0xa24a,
 	.link_freq = 3300000000LL,
+	.again_max = 1024,	/* 64.0x */
+	.again_reg_max = 0x3f00,
 	.modes = lyt828_modes,
 	.num_modes = ARRAY_SIZE(lyt828_modes),
 };
@@ -121,6 +128,8 @@ static const struct sony_lyt_variant sony_lyt600_data = {
 	.name = "Sony LYT-600",
 	.chip_id = 0x8202,
 	.link_freq = 2486400000LL,
+	.again_max = 512,	/* 32.0x (avoids 0x3f00 pedestal jump) */
+	.again_reg_max = 0x3e00,
 	.modes = lyt600_modes,
 	.num_modes = ARRAY_SIZE(lyt600_modes),
 };
@@ -284,13 +293,15 @@ static int sony_lyt_apply_mode(struct sony_lyt *sensor,
 	if (sensor->is_cphy) {
 		/*
 		 * Restore factory 3-trio C-PHY defaults (0x0111=3, 0x0114=2,
-		 * calibrated C-PHY TX timings and 8192x6144 RAW10 readout).
+		 * calibrated C-PHY TX timings and 8192x6144 RAW10 readout),
+		 * set 19.2 MHz EXCK_FREQ, then apply binning/crop if selected.
 		 */
 		cci_write(sensor->regmap, SONY_LYT_REG_SW_RESET, 0x01, &err);
 		if (err)
 			return err;
 		usleep_range(10000, 12000);
 
+		cci_write(sensor->regmap, SONY_LYT_REG_EXTCLK_FREQ, 0x1333, &err);
 		if (mode->width != SONY_LYT_NATIVE_WIDTH ||
 		    mode->height != SONY_LYT_NATIVE_HEIGHT) {
 			cci_write(sensor->regmap, SONY_LYT_REG_BINNING_MODE,
@@ -298,7 +309,7 @@ static int sony_lyt_apply_mode(struct sony_lyt *sensor,
 			cci_write(sensor->regmap, SONY_LYT_REG_BINNING_TYPE,
 				  mode->binning_type, &err);
 			cci_write(sensor->regmap, SONY_LYT_REG_BINNING_WEIGHT,
-				  0x02, &err);
+				  0x00, &err);
 			cci_write(sensor->regmap, SONY_LYT_REG_DIG_CROP_X_SIZE,
 				  mode->width, &err);
 			cci_write(sensor->regmap, SONY_LYT_REG_DIG_CROP_Y_SIZE,
@@ -358,9 +369,17 @@ static int sony_lyt_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_EXPOSURE:
 		ret = cci_write(sensor->regmap, SONY_LYT_REG_EXPOSURE, ctrl->val, NULL);
 		break;
-	case V4L2_CID_ANALOGUE_GAIN:
-		ret = cci_write(sensor->regmap, SONY_LYT_REG_AGAIN, ctrl->val, NULL);
+	case V4L2_CID_ANALOGUE_GAIN: {
+		u32 val = clamp_t(u32, ctrl->val, SONY_LYT_AGAIN_MIN,
+				  sensor->variant->again_max);
+		u32 reg = 16384U - DIV_ROUND_CLOSEST(16384U * SONY_LYT_AGAIN_MIN, val);
+
+		reg = ALIGN(reg, 4);
+		if (reg > sensor->variant->again_reg_max)
+			reg = sensor->variant->again_reg_max;
+		ret = cci_write(sensor->regmap, SONY_LYT_REG_AGAIN, reg, NULL);
 		break;
+	}
 	case V4L2_CID_DIGITAL_GAIN:
 		ret = cci_write(sensor->regmap, SONY_LYT_REG_DGAIN, ctrl->val, NULL);
 		break;
@@ -420,7 +439,8 @@ static int sony_lyt_init_controls(struct sony_lyt *sensor)
 					     1, SONY_LYT_EXPOSURE_DEFAULT);
 
 	v4l2_ctrl_new_std(hdlr, &sony_lyt_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
-			  0, 0x03e0, 1, 0x0100);
+			  SONY_LYT_AGAIN_MIN, sensor->variant->again_max, 1,
+			  SONY_LYT_AGAIN_DEFAULT);
 	v4l2_ctrl_new_std(hdlr, &sony_lyt_ctrl_ops, V4L2_CID_DIGITAL_GAIN,
 			  0x0100, 0x0fff, 1, 0x0100);
 	v4l2_ctrl_new_std_menu_items(hdlr, &sony_lyt_ctrl_ops, V4L2_CID_TEST_PATTERN,
@@ -470,6 +490,19 @@ static int sony_lyt_enable_streams(struct v4l2_subdev *sd,
 		goto err_pm;
 	}
 
+	{
+		u64 fcnt = 0, sig = 0, lane = 0;
+
+		usleep_range(40000, 45000);
+		cci_read(sensor->regmap, SONY_LYT_REG_FRAME_COUNT, &fcnt, NULL);
+		cci_read(sensor->regmap, SONY_LYT_REG_CSI_SIG_MODE, &sig, NULL);
+		cci_read(sensor->regmap, SONY_LYT_REG_CSI_LANE_MODE, &lane, NULL);
+		dev_info_ratelimited(dev, "stream on (%ux%u %s): fcnt=0x%02llx sig=0x%02llx lane=0x%02llx\n",
+				     sensor->cur_mode->width, sensor->cur_mode->height,
+				     sensor->is_cphy ? "cphy" : "dphy",
+				     fcnt, sig, lane);
+	}
+
 	return 0;
 
 err_pm:
@@ -483,8 +516,16 @@ static int sony_lyt_disable_streams(struct v4l2_subdev *sd,
 {
 	struct sony_lyt *sensor = sd_to_sony_lyt(sd);
 	struct device *dev = sd->dev;
+	u64 fcnt = 0;
+	int i;
 
 	cci_write(sensor->regmap, SONY_LYT_REG_STREAMING, 0x00, NULL);
+	for (i = 0; i < 15; i++) {
+		usleep_range(3000, 4000);
+		if (!cci_read(sensor->regmap, SONY_LYT_REG_FRAME_COUNT, &fcnt, NULL) &&
+		    fcnt == 0xff)
+			break;
+	}
 	pm_runtime_put_autosuspend(dev);
 
 	return 0;

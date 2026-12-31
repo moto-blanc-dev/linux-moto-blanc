@@ -36,6 +36,11 @@ struct rsc_drv;
  *                    trigger
  *             End: get irq, access req,
  *                  grab drv->lock, clear tcs_in_use, drop drv->lock
+ * @cmd_addrs: Snapshot of active command resource addresses in each TCS,
+ *             populated under drv->lock when tcs_in_use is set and cleared
+ *             under drv->lock in tcs_tx_done() to avoid racing MMIO reads
+ *             in check_for_req_inflight().
+ * @num_cmds:  Number of valid entries in @cmd_addrs for each active TCS.
  * @slots:     Indicates which of @cmd_addr are occupied; only used for
  *             SLEEP / WAKE TCSs.  Things are tightly packed in the
  *             case that (ncpt < MAX_CMDS_PER_TCS).  That is if ncpt = 2 and
@@ -49,6 +54,8 @@ struct tcs_group {
 	int num_tcs;
 	int ncpt;
 	const struct tcs_request *req[MAX_TCS_PER_TYPE];
+	u32 cmd_addrs[MAX_TCS_PER_TYPE][MAX_CMDS_PER_TCS];
+	u8 num_cmds[MAX_TCS_PER_TYPE];
 	DECLARE_BITMAP(slots, MAX_TCS_SLOTS);
 };
 
@@ -145,6 +152,7 @@ struct rsc_drv {
 };
 
 int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg);
+void rpmh_rsc_abort_req(struct rsc_drv *drv, const struct tcs_request *msg);
 int rpmh_rsc_write_ctrl_data(struct rsc_drv *drv,
 			     const struct tcs_request *msg);
 void rpmh_rsc_invalidate(struct rsc_drv *drv);

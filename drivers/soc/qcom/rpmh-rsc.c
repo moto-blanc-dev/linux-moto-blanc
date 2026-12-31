@@ -205,12 +205,6 @@ tcs_cmd_addr(const struct rsc_drv *drv, int reg, int tcs_id, int cmd_id)
 	return tcs_reg_addr(drv, reg, tcs_id) + drv->regs[RSC_DRV_CMD_OFFSET] * cmd_id;
 }
 
-static u32 read_tcs_cmd(const struct rsc_drv *drv, int reg, int tcs_id,
-			int cmd_id)
-{
-	return readl_relaxed(tcs_cmd_addr(drv, reg, tcs_id, cmd_id));
-}
-
 static u32 read_tcs_reg(const struct rsc_drv *drv, int reg, int tcs_id)
 {
 	return readl_relaxed(tcs_reg_addr(drv, reg, tcs_id));
@@ -349,19 +343,38 @@ static struct tcs_group *get_tcs_for_msg(struct rsc_drv *drv,
  *
  * Return: The stashed request.
  */
-static const struct tcs_request *get_req_from_tcs(struct rsc_drv *drv,
-						  int tcs_id)
+static const struct tcs_request *take_req_from_tcs_locked(struct rsc_drv *drv,
+							  int tcs_id)
 {
 	struct tcs_group *tcs;
 	int i;
 
 	for (i = 0; i < TCS_TYPE_NR; i++) {
 		tcs = &drv->tcs[i];
-		if (tcs->mask & BIT(tcs_id))
-			return tcs->req[tcs_id - tcs->offset];
+		if (tcs->mask & BIT(tcs_id)) {
+			int idx = tcs_id - tcs->offset;
+			const struct tcs_request *req = tcs->req[idx];
+
+			tcs->req[idx] = NULL;
+			return req;
+		}
 	}
 
 	return NULL;
+}
+
+static void clear_tcs_inflight_locked(struct rsc_drv *drv, int tcs_id)
+{
+	struct tcs_group *tcs;
+	int i;
+
+	for (i = 0; i < TCS_TYPE_NR; i++) {
+		tcs = &drv->tcs[i];
+		if (tcs->mask & BIT(tcs_id)) {
+			tcs->num_cmds[tcs_id - tcs->offset] = 0;
+			return;
+		}
+	}
 }
 
 /**
@@ -449,26 +462,27 @@ static irqreturn_t tcs_tx_done(int irq, void *p)
 	irq_status = readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
 
 	for_each_set_bit(i, &irq_status, BITS_PER_TYPE(u32)) {
-		req = get_req_from_tcs(drv, i);
-		if (WARN_ON(!req))
-			goto skip;
+		spin_lock(&drv->lock);
+		req = take_req_from_tcs_locked(drv, i);
+		if (req) {
+			trace_rpmh_tx_done(drv, i, req);
 
-		trace_rpmh_tx_done(drv, i, req);
-
-		if (req->is_read) {
-			reg = drv->regs[RSC_DRV_CMD_RESP_DATA];
-			req->cmds[0].data = read_tcs_reg(drv, reg, i);
+			if (req->is_read) {
+				reg = drv->regs[RSC_DRV_CMD_RESP_DATA];
+				req->cmds[0].data = read_tcs_reg(drv, reg, i);
+			}
 		}
 
-		/* Clear AMC trigger & enable modes and
-		 * disable interrupt for this TCS
+		/*
+		 * Clear AMC trigger & enable modes, reclaim the TCS, and
+		 * release tcs_in_use atomically with taking req so a timeout
+		 * abort cannot race on the request pointer.
 		 */
-		__tcs_set_trigger(drv, i, false);
-skip:
-		/* Reclaim the TCS */
+		if (req)
+			__tcs_set_trigger(drv, i, false);
 		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i, 0);
 		writel_relaxed(BIT(i), drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR]);
-		spin_lock(&drv->lock);
+		clear_tcs_inflight_locked(drv, i);
 		clear_bit(i, drv->tcs_in_use);
 		/*
 		 * Disable interrupt for WAKE TCS to avoid being
@@ -561,16 +575,14 @@ static void __tcs_buffer_write(struct rsc_drv *drv, int tcs_id, int cmd_id,
 static int check_for_req_inflight(struct rsc_drv *drv, struct tcs_group *tcs,
 				  const struct tcs_request *msg)
 {
-	unsigned long curr_enabled;
 	u32 addr;
-	int j, k;
+	int j, k, idx;
 	int i = tcs->offset;
 
 	for_each_set_bit_from(i, drv->tcs_in_use, tcs->offset + tcs->num_tcs) {
-		curr_enabled = read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i);
-
-		for_each_set_bit(j, &curr_enabled, MAX_CMDS_PER_TCS) {
-			addr = read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_ADDR], i, j);
+		idx = i - tcs->offset;
+		for (j = 0; j < tcs->num_cmds[idx]; j++) {
+			addr = tcs->cmd_addrs[idx][j];
 			for (k = 0; k < msg->num_cmds; k++) {
 				if (cmd_db_match_resource_addr(msg->cmds[k].addr, addr))
 					return -EBUSY;
@@ -674,7 +686,15 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
 			    (tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
 			    drv->lock);
 
-	tcs->req[tcs_id - tcs->offset] = msg;
+	{
+		int idx = tcs_id - tcs->offset;
+		int k, num_cmds = min_t(int, msg->num_cmds, MAX_CMDS_PER_TCS);
+
+		tcs->req[idx] = msg;
+		tcs->num_cmds[idx] = num_cmds;
+		for (k = 0; k < num_cmds; k++)
+			tcs->cmd_addrs[idx][k] = msg->cmds[k].addr;
+	}
 	set_bit(tcs_id, drv->tcs_in_use);
 	if (msg->state == RPMH_ACTIVE_ONLY_STATE && tcs->type != ACTIVE_TCS) {
 		/*
@@ -699,6 +719,66 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
 	__tcs_set_trigger(drv, tcs_id, true);
 
 	return 0;
+}
+
+/**
+ * rpmh_rsc_abort_req() - Detach and reclaim a timed-out ACTIVE_ONLY request.
+ * @drv: The controller.
+ * @msg: The request that timed out before completion.
+ *
+ * Prevents both UAF if a late TX-done IRQ arrives after the caller frees @msg
+ * and permanent icc_bw_lock / tcs_wait deadlocks caused by leaving tcs_in_use
+ * and cmd_addrs wedged forever.
+ */
+void rpmh_rsc_abort_req(struct rsc_drv *drv, const struct tcs_request *msg)
+{
+	struct tcs_group *tcs;
+	unsigned long flags;
+	int i;
+
+	tcs = get_tcs_for_msg(drv, msg);
+	if (IS_ERR(tcs))
+		return;
+
+	spin_lock_irqsave(&drv->lock, flags);
+	for (i = 0; i < tcs->num_tcs; i++) {
+		int tcs_id = tcs->offset + i;
+		u32 status, irq_st, cmd_en, ctrl;
+		int k;
+
+		if (tcs->req[i] != msg)
+			continue;
+
+		status = read_tcs_reg(drv, drv->regs[RSC_DRV_STATUS], tcs_id);
+		irq_st = readl_relaxed(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
+		cmd_en = read_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id);
+		pr_err_ratelimited("%s: AMC TCS %d timeout (status=%#x irq=%#x cmd_en=%#x num_cmds=%u)\n",
+				   drv->name, tcs_id, status, irq_st, cmd_en,
+				   msg->num_cmds);
+		for (k = 0; k < msg->num_cmds && k < MAX_CMDS_PER_TCS; k++) {
+			u32 cst = readl_relaxed(tcs_cmd_addr(drv, drv->regs[RSC_DRV_CMD_STATUS],
+							     tcs_id, k));
+
+			pr_err_ratelimited("%s:   cmd[%d] addr=%#x data=%#x wait=%d status=%#x\n",
+					   drv->name, k, msg->cmds[k].addr,
+					   msg->cmds[k].data, msg->cmds[k].wait, cst);
+		}
+
+		tcs->req[i] = NULL;
+		tcs->num_cmds[i] = 0;
+
+		ctrl = read_tcs_reg(drv, drv->regs[RSC_DRV_CONTROL], tcs_id);
+		ctrl &= ~(TCS_AMC_MODE_TRIGGER | TCS_AMC_MODE_ENABLE);
+		write_tcs_reg(drv, drv->regs[RSC_DRV_CONTROL], tcs_id, ctrl);
+		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], tcs_id, 0);
+		writel_relaxed(BIT(tcs_id), drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR]);
+		clear_bit(tcs_id, drv->tcs_in_use);
+		if (!drv->tcs[ACTIVE_TCS].num_tcs)
+			enable_tcs_irq(drv, tcs_id, false);
+		break;
+	}
+	spin_unlock_irqrestore(&drv->lock, flags);
+	wake_up_all(&drv->tcs_wait);
 }
 
 /**
@@ -952,13 +1032,20 @@ static int rpmh_rsc_pd_callback(struct notifier_block *nfb,
 				unsigned long action, void *v)
 {
 	struct rsc_drv *drv = container_of(nfb, struct rsc_drv, genpd_nb);
+	int ret = NOTIFY_OK;
 
-	/* We don't need to lock as genpd on/off are serialized */
-	if ((action == GENPD_NOTIFY_PRE_OFF) &&
-	    (rpmh_rsc_ctrlr_is_busy(drv) || rpmh_flush(&drv->client)))
+	if (action != GENPD_NOTIFY_PRE_OFF)
+		return NOTIFY_OK;
+
+	if (!spin_trylock(&drv->lock))
 		return NOTIFY_BAD;
 
-	return NOTIFY_OK;
+	if (rpmh_rsc_ctrlr_is_busy(drv) || rpmh_flush(&drv->client))
+		ret = NOTIFY_BAD;
+
+	spin_unlock(&drv->lock);
+
+	return ret;
 }
 
 static void rpmh_rsc_pd_detach(void *data)
